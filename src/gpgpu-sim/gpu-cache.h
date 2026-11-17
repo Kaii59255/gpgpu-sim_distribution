@@ -1050,6 +1050,12 @@ class mshr_table {
   void display(FILE *fp) const;
   // Returns true if there is a pending read after write
   bool is_read_after_write_pending(new_addr_type block_addr);
+  // instrumentation accessors (read-only)
+  unsigned num_used() const { return m_data.size(); }
+  unsigned merged_count(new_addr_type block_addr) const {
+    table::const_iterator i = m_data.find(block_addr);
+    return (i == m_data.end()) ? 0 : (unsigned)i->second.m_list.size();
+  }
 
   void check_mshr_parameters(unsigned num_entries, unsigned max_merged) {
     assert(m_num_entries == num_entries &&

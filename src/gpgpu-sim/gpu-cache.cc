@@ -36,6 +36,221 @@
 #include "hashing.h"
 #include "stat-tool.h"
 
+// ===== RF breakdown counters (instrumentation) =====
+#include <map>
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cctype>
+struct rf_counter_t {
+  std::map<std::string, std::vector<unsigned long long> > by_cache;
+  ~rf_counter_t() {
+    std::map<std::string, std::vector<unsigned long long> > agg;
+    for (std::map<std::string, std::vector<unsigned long long> >::iterator it = by_cache.begin(); it != by_cache.end(); ++it) {
+      std::string k = it->first;
+      while (!k.empty() && isdigit((unsigned char)k[k.size() - 1])) k.erase(k.size() - 1);
+      std::vector<unsigned long long> &a = agg[k];
+      if (a.empty()) a.assign(NUM_CACHE_RESERVATION_FAIL_STATUS, 0);
+      for (size_t i = 0; i < it->second.size(); i++) a[i] += it->second[i];
+    }
+    for (std::map<std::string, std::vector<unsigned long long> >::iterator it = agg.begin(); it != agg.end(); ++it) {
+      printf("RF_BREAKDOWN %s LINE_ALLOC_FAIL=%llu MISS_QUEUE_FULL=%llu MSHR_ENTRY_FAIL=%llu MSHR_MERGE_FAIL=%llu MSHR_RW_PENDING=%llu\n",
+             it->first.c_str(), it->second[LINE_ALLOC_FAIL], it->second[MISS_QUEUE_FULL],
+             it->second[MSHR_ENRTY_FAIL], it->second[MSHR_MERGE_ENRTY_FAIL], it->second[MSHR_RW_PENDING]);
+    }
+    fflush(stdout);
+  }
+};
+static rf_counter_t g_rf_counter;
+static inline int rf_count(const std::string &name, int reason) {
+  std::vector<unsigned long long> &v = g_rf_counter.by_cache[name];
+  if (v.empty()) v.assign(NUM_CACHE_RESERVATION_FAIL_STATUS, 0);
+  v[reason]++;
+  return 0;
+}
+// ===== end instrumentation =====
+
+// ===== MSHR usage / lifetime counters (instrumentation, L1D only) =====
+#include <cstring>
+struct mshr_acc_t {
+  unsigned entries, max_merge;
+  unsigned long long samples, sum_used, max_used, full, nonzero, sum_used_nz;
+  unsigned long long occ_hist[6];
+  unsigned long long n_new, n_merge, n_entries, sum_life, max_life;
+  unsigned long long life_hist[6];
+  unsigned long long sum_peak, at_max;
+  unsigned long long peak_hist[7];
+  mshr_acc_t() { memset(this, 0, sizeof(*this)); }
+};
+struct mshr_rec_t { unsigned long long t0; unsigned peak; };
+typedef std::map<unsigned long long, mshr_rec_t> mshr_rec_map_t;
+struct mshr_stat_t {
+  std::map<std::string, mshr_acc_t> acc;
+  std::map<std::string, mshr_rec_map_t> rec;
+  ~mshr_stat_t() {
+    std::map<std::string, mshr_acc_t> agg;
+    for (std::map<std::string, mshr_acc_t>::iterator it = acc.begin(); it != acc.end(); ++it) {
+      std::string k = it->first;
+      while (!k.empty() && isdigit((unsigned char)k[k.size() - 1])) k.erase(k.size() - 1);
+      mshr_acc_t &g = agg[k];
+      const mshr_acc_t &a = it->second;
+      g.entries = a.entries; g.max_merge = a.max_merge;
+      g.samples += a.samples; g.sum_used += a.sum_used;
+      if (a.max_used > g.max_used) g.max_used = a.max_used;
+      g.full += a.full; g.nonzero += a.nonzero; g.sum_used_nz += a.sum_used_nz;
+      for (int i = 0; i < 6; i++) { g.occ_hist[i] += a.occ_hist[i]; g.life_hist[i] += a.life_hist[i]; }
+      for (int i = 0; i < 7; i++) g.peak_hist[i] += a.peak_hist[i];
+      g.n_new += a.n_new; g.n_merge += a.n_merge; g.n_entries += a.n_entries;
+      g.sum_life += a.sum_life;
+      if (a.max_life > g.max_life) g.max_life = a.max_life;
+      g.sum_peak += a.sum_peak; g.at_max += a.at_max;
+    }
+    for (std::map<std::string, mshr_acc_t>::iterator it = agg.begin(); it != agg.end(); ++it) {
+      const mshr_acc_t &g = it->second;
+      double avg_used = g.samples ? (double)g.sum_used / g.samples : 0.0;
+      double avg_nz = g.nonzero ? (double)g.sum_used_nz / g.nonzero : 0.0;
+      double avg_life = g.n_entries ? (double)g.sum_life / g.n_entries : 0.0;
+      double avg_peak = g.n_entries ? (double)g.sum_peak / g.n_entries : 0.0;
+      printf("MSHR_OCC %s capacity=%u samples=%llu avg_used=%.3f max_used=%llu full_cycles=%llu nonzero_cycles=%llu avg_used_nonzero=%.3f occ0=%llu occ_le25=%llu occ_le50=%llu occ_le75=%llu occ_lt100=%llu occ_full=%llu\n",
+             it->first.c_str(), g.entries, g.samples, avg_used, g.max_used, g.full, g.nonzero, avg_nz,
+             g.occ_hist[0], g.occ_hist[1], g.occ_hist[2], g.occ_hist[3], g.occ_hist[4], g.occ_hist[5]);
+      printf("MSHR_LIFE %s entries=%llu avg_life=%.1f max_life=%llu life_lt100=%llu life_lt200=%llu life_lt400=%llu life_lt800=%llu life_lt1600=%llu life_ge1600=%llu\n",
+             it->first.c_str(), g.n_entries, avg_life, g.max_life,
+             g.life_hist[0], g.life_hist[1], g.life_hist[2], g.life_hist[3], g.life_hist[4], g.life_hist[5]);
+      printf("MSHR_MERGE %s new_alloc=%llu merges=%llu avg_peak=%.3f at_max=%llu max_merge=%u peak1=%llu peak2=%llu peak3_4=%llu peak5_8=%llu peak9_16=%llu peak17_32=%llu peak_gt32=%llu\n",
+             it->first.c_str(), g.n_new, g.n_merge, avg_peak, g.at_max, g.max_merge,
+             g.peak_hist[0], g.peak_hist[1], g.peak_hist[2], g.peak_hist[3], g.peak_hist[4], g.peak_hist[5], g.peak_hist[6]);
+    }
+    fflush(stdout);
+  }
+};
+static mshr_stat_t g_mshr_stat;
+// ===== begin XSM: cross-SM request statistics (L1D only) =====
+#include <unordered_map>
+#include <cstring>
+#include <cstdio>
+struct xsm_line_t {
+  unsigned tl[16];
+  unsigned req, rf_mshr, rf_other;
+  unsigned short mask;
+  xsm_line_t() { memset(this, 0, sizeof(*this)); }
+};
+struct xsm_stat_t {
+  std::unordered_map<unsigned long long, xsm_line_t> lines;
+  unsigned long long n_req, n_first, n_cross, n_self, c100, c500, c2000, c10000, cgt;
+  xsm_stat_t() : n_req(0), n_first(0), n_cross(0), n_self(0), c100(0), c500(0), c2000(0), c10000(0), cgt(0) {}
+  ~xsm_stat_t() {
+    if (n_req == 0) return;
+    unsigned long long dl[6] = {0,0,0,0,0,0}, dq[6] = {0,0,0,0,0,0}, dm[6] = {0,0,0,0,0,0}, dof[6] = {0,0,0,0,0,0};
+    unsigned long long none_m = 0, none_o = 0;
+    std::unordered_map<unsigned long long, xsm_line_t>::iterator it;
+    for (it = lines.begin(); it != lines.end(); ++it) {
+      const xsm_line_t &li = it->second;
+      int d = __builtin_popcount((unsigned)li.mask);
+      if (d == 0) { none_m += li.rf_mshr; none_o += li.rf_other; continue; }
+      int b = d == 1 ? 0 : d == 2 ? 1 : d <= 4 ? 2 : d <= 8 ? 3 : d <= 14 ? 4 : 5;
+      dl[b]++; dq[b] += li.req; dm[b] += li.rf_mshr; dof[b] += li.rf_other;
+    }
+    printf("XSM_REQ L1D n_req=%llu n_first=%llu n_cross=%llu n_self_only=%llu cross_le100=%llu cross_101_500=%llu cross_501_2000=%llu cross_2001_10000=%llu cross_gt10000=%llu lines=%llu\n", n_req, n_first, n_cross, n_self, c100, c500, c2000, c10000, cgt, (unsigned long long)lines.size());
+    printf("XSM_DEG_LINES L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dl[0], dl[1], dl[2], dl[3], dl[4], dl[5]);
+    printf("XSM_DEG_REQ L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dq[0], dq[1], dq[2], dq[3], dq[4], dq[5]);
+    printf("XSM_DEG_RFM L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu none=%llu\n", dm[0], dm[1], dm[2], dm[3], dm[4], dm[5], none_m);
+    printf("XSM_DEG_RFO L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu none=%llu\n", dof[0], dof[1], dof[2], dof[3], dof[4], dof[5], none_o);
+  }
+};
+static xsm_stat_t g_xsm;
+static inline bool xsm_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
+static inline int xsm_sm_id(const std::string &n) {
+  int v = 0, mul = 1;
+  for (int i = (int)n.size() - 1; i >= 0 && n[i] >= '0' && n[i] <= '9'; --i) { v += (n[i] - '0') * mul; mul *= 10; }
+  return v > 15 ? 15 : v;
+}
+static inline int xsm_note_req(const std::string &name, unsigned long long addr, unsigned t) {
+  if (!xsm_is_l1d(name)) return 0;
+  int sm = xsm_sm_id(name);
+  xsm_line_t &li = g_xsm.lines[addr];
+  g_xsm.n_req++;
+  unsigned others = li.mask & ~(1u << sm);
+  if (li.mask == 0) g_xsm.n_first++;
+  else if (others) {
+    g_xsm.n_cross++;
+    unsigned best = 0xffffffffu;
+    for (int o = 0; o < 16; o++) if (others & (1u << o)) { unsigned dt = t - li.tl[o]; if (dt < best) best = dt; }
+    if (best <= 100) g_xsm.c100++; else if (best <= 500) g_xsm.c500++; else if (best <= 2000) g_xsm.c2000++; else if (best <= 10000) g_xsm.c10000++; else g_xsm.cgt++;
+  } else g_xsm.n_self++;
+  li.mask |= (unsigned short)(1u << sm);
+  li.tl[sm] = t;
+  li.req++;
+  return 0;
+}
+static inline int xsm_note_rf(const std::string &name, unsigned long long addr, int reason) {
+  if (!xsm_is_l1d(name)) return 0;
+  xsm_line_t &li = g_xsm.lines[addr & ~127ULL];
+  if (reason == MSHR_ENRTY_FAIL || reason == MSHR_MERGE_ENRTY_FAIL) li.rf_mshr++; else li.rf_other++;
+  return 0;
+}
+// ===== end XSM =====
+
+static inline bool mshr_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
+static inline int mshr_note_add(const std::string &name, unsigned long long addr, unsigned t, unsigned merged_now, unsigned max_merge) {
+  if (!mshr_is_l1d(name)) return 0;
+  mshr_acc_t &a = g_mshr_stat.acc[name];
+  a.max_merge = max_merge;
+  mshr_rec_map_t &r = g_mshr_stat.rec[name];
+  if (merged_now <= 1) {
+    a.n_new++;
+    xsm_note_req(name, addr, t);
+    mshr_rec_t x; x.t0 = t; x.peak = 1;
+    r[addr] = x;
+  } else {
+    a.n_merge++;
+    mshr_rec_map_t::iterator it = r.find(addr);
+    if (it != r.end() && merged_now > it->second.peak) it->second.peak = merged_now;
+  }
+  return 0;
+}
+static inline int mshr_note_fill(const std::string &name, unsigned long long addr, unsigned t) {
+  if (!mshr_is_l1d(name)) return 0;
+  std::map<std::string, mshr_rec_map_t>::iterator rit = g_mshr_stat.rec.find(name);
+  if (rit == g_mshr_stat.rec.end()) return 0;
+  mshr_rec_map_t::iterator it = rit->second.find(addr);
+  if (it == rit->second.end()) return 0;
+  mshr_acc_t &a = g_mshr_stat.acc[name];
+  unsigned long long life = (t >= it->second.t0) ? (t - it->second.t0) : 0;
+  a.n_entries++; a.sum_life += life;
+  if (life > a.max_life) a.max_life = life;
+  int b = life < 100 ? 0 : life < 200 ? 1 : life < 400 ? 2 : life < 800 ? 3 : life < 1600 ? 4 : 5;
+  a.life_hist[b]++;
+  unsigned pk = it->second.peak;
+  a.sum_peak += pk;
+  if (a.max_merge && pk >= a.max_merge) a.at_max++;
+  int pb = pk <= 1 ? 0 : pk == 2 ? 1 : pk <= 4 ? 2 : pk <= 8 ? 3 : pk <= 16 ? 4 : pk <= 32 ? 5 : 6;
+  a.peak_hist[pb]++;
+  rit->second.erase(it);
+  return 0;
+}
+static inline int mshr_note_cycle(const std::string &name, unsigned used, unsigned cap) {
+  if (!mshr_is_l1d(name)) return 0;
+  mshr_acc_t &a = g_mshr_stat.acc[name];
+  a.entries = cap;
+  a.samples++; a.sum_used += used;
+  if (used > a.max_used) a.max_used = used;
+  if (cap && used >= cap) a.full++;
+  if (used > 0) { a.nonzero++; a.sum_used_nz += used; }
+  int b;
+  if (used == 0) b = 0;
+  else if (cap && used >= cap) b = 5;
+  else {
+    unsigned pct = cap ? (used * 100) / cap : 0;
+    b = (pct <= 25) ? 1 : (pct <= 50) ? 2 : (pct <= 75) ? 3 : 4;
+  }
+  a.occ_hist[b]++;
+  return 0;
+}
+// ===== end MSHR instrumentation =====
+
+
+
 // used to allocate memory that is large enough to adapt the changes in cache
 // size across kernels
 
@@ -1213,6 +1428,7 @@ bool baseline_cache::bandwidth_management::fill_port_free() const {
 
 /// Sends next request to lower level of memory
 void baseline_cache::cycle() {
+  mshr_note_cycle(m_name, m_mshrs.num_used(), m_config.m_mshr_entries);
   if (!m_miss_queue.empty()) {
     mem_fetch *mf = m_miss_queue.front();
     if (!m_memport->full(mf->size(), mf->get_is_write())) {
@@ -1259,7 +1475,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   } else
     abort();
   bool has_atomic = false;
-  m_mshrs.mark_ready(e->second.m_block_addr, has_atomic);
+  m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
   if (has_atomic) {
     assert(m_config.m_alloc_policy == ON_MISS);
     cache_block_t *block = m_tag_array->get_block(e->second.m_cache_index);
@@ -1367,7 +1583,7 @@ void baseline_cache::send_read_request(new_addr_type addr,
     else
       m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
 
-    m_mshrs.add(mshr_addr, mf);
+    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge);
     m_stats.inc_stats(mf->get_access_type(), MSHR_HIT, mf->get_streamID());
     do_miss = true;
 
@@ -1378,7 +1594,7 @@ void baseline_cache::send_read_request(new_addr_type addr,
     else
       m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
 
-    m_mshrs.add(mshr_addr, mf);
+    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge);
     m_extra_mf_fields[mf] = extra_mf_fields(
         mshr_addr, mf->get_addr(), cache_index, mf->get_data_size(), m_config);
     mf->set_data_size(m_config.get_atom_sz());
@@ -1389,10 +1605,10 @@ void baseline_cache::send_read_request(new_addr_type addr,
 
     do_miss = true;
   } else if (mshr_hit && !mshr_avail)
-    m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
+    (rf_count(m_name, MSHR_MERGE_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_MERGE_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
                            mf->get_streamID());
   else if (!mshr_hit && !mshr_avail)
-    m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
+    (rf_count(m_name, MSHR_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
                            mf->get_streamID());
   else
     assert(0);
@@ -1453,7 +1669,7 @@ cache_request_status data_cache::wr_hit_wt(new_addr_type addr,
                                            std::list<cache_event> &events,
                                            enum cache_request_status status) {
   if (miss_queue_full(0)) {
-    m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+    (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                            mf->get_streamID());
     return RESERVATION_FAIL;  // cannot handle request this cycle
   }
@@ -1482,7 +1698,7 @@ cache_request_status data_cache::wr_hit_we(new_addr_type addr,
                                            std::list<cache_event> &events,
                                            enum cache_request_status status) {
   if (miss_queue_full(0)) {
-    m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+    (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                            mf->get_streamID());
     return RESERVATION_FAIL;  // cannot handle request this cycle
   }
@@ -1532,13 +1748,13 @@ enum cache_request_status data_cache::wr_miss_wa_naive(
          (m_miss_queue.size() < m_config.m_miss_queue_size)))) {
     // check what is the exactly the failure reason
     if (miss_queue_full(2))
-      m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+      (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                              mf->get_streamID());
     else if (mshr_hit && !mshr_avail)
-      m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
+      (rf_count(m_name, MSHR_MERGE_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_MERGE_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
                              mf->get_streamID());
     else if (!mshr_hit && !mshr_avail)
-      m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
+      (rf_count(m_name, MSHR_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
                              mf->get_streamID());
     else
       assert(0);
@@ -1609,7 +1825,7 @@ enum cache_request_status data_cache::wr_miss_wa_fetch_on_write(
     // reserve mshr
 
     if (miss_queue_full(0)) {
-      m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+      (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                              mf->get_streamID());
       return RESERVATION_FAIL;  // cannot handle request this cycle
     }
@@ -1657,13 +1873,13 @@ enum cache_request_status data_cache::wr_miss_wa_fetch_on_write(
            (m_miss_queue.size() < m_config.m_miss_queue_size)))) {
       // check what is the exactly the failure reason
       if (miss_queue_full(1))
-        m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+        (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                                mf->get_streamID());
       else if (mshr_hit && !mshr_avail)
-        m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
+        (rf_count(m_name, MSHR_MERGE_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_MERGE_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL,
                                mf->get_streamID());
       else if (!mshr_hit && !mshr_avail)
-        m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
+        (rf_count(m_name, MSHR_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL,
                                mf->get_streamID());
       else
         assert(0);
@@ -1677,7 +1893,7 @@ enum cache_request_status data_cache::wr_miss_wa_fetch_on_write(
     if (m_mshrs.probe(mshr_addr) &&
         m_mshrs.is_read_after_write_pending(mshr_addr) && mf->is_write()) {
       // assert(0);
-      m_stats.inc_fail_stats(mf->get_access_type(), MSHR_RW_PENDING,
+      (rf_count(m_name, MSHR_RW_PENDING), xsm_note_rf(m_name, mf->get_addr(), MSHR_RW_PENDING)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_RW_PENDING,
                              mf->get_streamID());
       return RESERVATION_FAIL;
     }
@@ -1738,7 +1954,7 @@ enum cache_request_status data_cache::wr_miss_wa_lazy_fetch_on_read(
   // mshr
 
   if (miss_queue_full(0)) {
-    m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+    (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                            mf->get_streamID());
     return RESERVATION_FAIL;  // cannot handle request this cycle
   }
@@ -1800,7 +2016,7 @@ enum cache_request_status data_cache::wr_miss_no_wa(
     new_addr_type addr, unsigned cache_index, mem_fetch *mf, unsigned time,
     std::list<cache_event> &events, enum cache_request_status status) {
   if (miss_queue_full(0)) {
-    m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+    (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                            mf->get_streamID());
     return RESERVATION_FAIL;  // cannot handle request this cycle
   }
@@ -1846,7 +2062,7 @@ enum cache_request_status data_cache::rd_miss_base(
   if (miss_queue_full(1)) {
     // cannot handle request this cycle
     // (might need to generate two requests)
-    m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+    (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                            mf->get_streamID());
     return RESERVATION_FAIL;
   }
@@ -1906,11 +2122,11 @@ enum cache_request_status read_only_cache::access(
         cache_status = RESERVATION_FAIL;
     } else {
       cache_status = RESERVATION_FAIL;
-      m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
+      (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL,
                              mf->get_streamID());
     }
   } else {
-    m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
+    (rf_count(m_name, LINE_ALLOC_FAIL), xsm_note_rf(m_name, mf->get_addr(), LINE_ALLOC_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
                            mf->get_streamID());
   }
 
@@ -1947,7 +2163,7 @@ enum cache_request_status data_cache::process_tag_probe(
     } else {
       // the only reason for reservation fail here is LINE_ALLOC_FAIL (i.e all
       // lines are reserved)
-      m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
+      (rf_count(m_name, LINE_ALLOC_FAIL), xsm_note_rf(m_name, mf->get_addr(), LINE_ALLOC_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
                              mf->get_streamID());
     }
   } else {  // Read
@@ -1960,7 +2176,7 @@ enum cache_request_status data_cache::process_tag_probe(
     } else {
       // the only reason for reservation fail here is LINE_ALLOC_FAIL (i.e all
       // lines are reserved)
-      m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
+      (rf_count(m_name, LINE_ALLOC_FAIL), xsm_note_rf(m_name, mf->get_addr(), LINE_ALLOC_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), LINE_ALLOC_FAIL,
                              mf->get_streamID());
     }
   }

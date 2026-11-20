@@ -133,6 +133,13 @@ struct xsm_line_t {
   unsigned tl[16];
   unsigned req, rf_mshr, rf_other;
   unsigned short mask;
+  // XSM2: 依共用程度分析 MSHR RF 的成因
+  unsigned short inflight;            // 目前哪些 SM 的 L1D MSHR 正在等這條 line
+  unsigned rf_ent, rf_mrg;            // MSHR entry 不足 / slot 不足（分開計）
+  unsigned n_fill;                    // 已回填的 entry 數
+  unsigned long long sum_life, sum_peak;   // entry 占用時間與最大合併數的總和
+  unsigned long long sum_conc_alloc;  // 配置 entry 時，其他 SM 同時在等的數量總和
+  unsigned long long sum_conc_rf;     // 發生 MSHR RF 時，其他 SM 同時在等的數量總和
   xsm_line_t() { memset(this, 0, sizeof(*this)); }
 };
 struct xsm_stat_t {
@@ -143,6 +150,8 @@ struct xsm_stat_t {
     if (n_req == 0) return;
     unsigned long long dl[6] = {0,0,0,0,0,0}, dq[6] = {0,0,0,0,0,0}, dm[6] = {0,0,0,0,0,0}, dof[6] = {0,0,0,0,0,0};
     unsigned long long none_m = 0, none_o = 0;
+    unsigned long long de[6] = {0,0,0,0,0,0}, dg[6] = {0,0,0,0,0,0}, dn[6] = {0,0,0,0,0,0}, dli[6] = {0,0,0,0,0,0},
+                       dpk[6] = {0,0,0,0,0,0}, dca[6] = {0,0,0,0,0,0}, dcr[6] = {0,0,0,0,0,0};
     std::unordered_map<unsigned long long, xsm_line_t>::iterator it;
     for (it = lines.begin(); it != lines.end(); ++it) {
       const xsm_line_t &li = it->second;
@@ -150,12 +159,28 @@ struct xsm_stat_t {
       if (d == 0) { none_m += li.rf_mshr; none_o += li.rf_other; continue; }
       int b = d == 1 ? 0 : d == 2 ? 1 : d <= 4 ? 2 : d <= 8 ? 3 : d <= 14 ? 4 : 5;
       dl[b]++; dq[b] += li.req; dm[b] += li.rf_mshr; dof[b] += li.rf_other;
+      de[b] += li.rf_ent; dg[b] += li.rf_mrg; dn[b] += li.n_fill; dli[b] += li.sum_life;
+      dpk[b] += li.sum_peak; dca[b] += li.sum_conc_alloc; dcr[b] += li.sum_conc_rf;
     }
     printf("XSM_REQ L1D n_req=%llu n_first=%llu n_cross=%llu n_self_only=%llu cross_le100=%llu cross_101_500=%llu cross_501_2000=%llu cross_2001_10000=%llu cross_gt10000=%llu lines=%llu\n", n_req, n_first, n_cross, n_self, c100, c500, c2000, c10000, cgt, (unsigned long long)lines.size());
     printf("XSM_DEG_LINES L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dl[0], dl[1], dl[2], dl[3], dl[4], dl[5]);
     printf("XSM_DEG_REQ L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dq[0], dq[1], dq[2], dq[3], dq[4], dq[5]);
     printf("XSM_DEG_RFM L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu none=%llu\n", dm[0], dm[1], dm[2], dm[3], dm[4], dm[5], none_m);
     printf("XSM_DEG_RFO L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu none=%llu\n", dof[0], dof[1], dof[2], dof[3], dof[4], dof[5], none_o);
+    // XSM2 輸出：計數為整數；平均值 = 總和 / 次數
+    printf("XSM2_RFE L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", de[0], de[1], de[2], de[3], de[4], de[5]);
+    printf("XSM2_RFG L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dg[0], dg[1], dg[2], dg[3], dg[4], dg[5]);
+    printf("XSM2_FILL L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dn[0], dn[1], dn[2], dn[3], dn[4], dn[5]);
+#define XSM2_AVG(a, n, i) ((n)[i] ? (double)(a)[i] / (n)[i] : 0.0)
+    printf("XSM2_LIFE L1D d1=%.1f d2=%.1f d3_4=%.1f d5_8=%.1f d9_14=%.1f d15=%.1f\n",
+           XSM2_AVG(dli, dn, 0), XSM2_AVG(dli, dn, 1), XSM2_AVG(dli, dn, 2), XSM2_AVG(dli, dn, 3), XSM2_AVG(dli, dn, 4), XSM2_AVG(dli, dn, 5));
+    printf("XSM2_PEAK L1D d1=%.3f d2=%.3f d3_4=%.3f d5_8=%.3f d9_14=%.3f d15=%.3f\n",
+           XSM2_AVG(dpk, dn, 0), XSM2_AVG(dpk, dn, 1), XSM2_AVG(dpk, dn, 2), XSM2_AVG(dpk, dn, 3), XSM2_AVG(dpk, dn, 4), XSM2_AVG(dpk, dn, 5));
+    printf("XSM2_CONC_ALLOC L1D d1=%.3f d2=%.3f d3_4=%.3f d5_8=%.3f d9_14=%.3f d15=%.3f\n",
+           XSM2_AVG(dca, dq, 0), XSM2_AVG(dca, dq, 1), XSM2_AVG(dca, dq, 2), XSM2_AVG(dca, dq, 3), XSM2_AVG(dca, dq, 4), XSM2_AVG(dca, dq, 5));
+    printf("XSM2_CONC_RF L1D d1=%.3f d2=%.3f d3_4=%.3f d5_8=%.3f d9_14=%.3f d15=%.3f\n",
+           XSM2_AVG(dcr, dm, 0), XSM2_AVG(dcr, dm, 1), XSM2_AVG(dcr, dm, 2), XSM2_AVG(dcr, dm, 3), XSM2_AVG(dcr, dm, 4), XSM2_AVG(dcr, dm, 5));
+#undef XSM2_AVG
   }
 };
 static xsm_stat_t g_xsm;
@@ -178,6 +203,8 @@ static inline int xsm_note_req(const std::string &name, unsigned long long addr,
     for (int o = 0; o < 16; o++) if (others & (1u << o)) { unsigned dt = t - li.tl[o]; if (dt < best) best = dt; }
     if (best <= 100) g_xsm.c100++; else if (best <= 500) g_xsm.c500++; else if (best <= 2000) g_xsm.c2000++; else if (best <= 10000) g_xsm.c10000++; else g_xsm.cgt++;
   } else g_xsm.n_self++;
+  li.sum_conc_alloc += __builtin_popcount((unsigned)(li.inflight & ~(1u << sm)));
+  li.inflight |= (unsigned short)(1u << sm);
   li.mask |= (unsigned short)(1u << sm);
   li.tl[sm] = t;
   li.req++;
@@ -186,8 +213,22 @@ static inline int xsm_note_req(const std::string &name, unsigned long long addr,
 static inline int xsm_note_rf(const std::string &name, unsigned long long addr, int reason) {
   if (!xsm_is_l1d(name)) return 0;
   xsm_line_t &li = g_xsm.lines[addr & ~127ULL];
-  if (reason == MSHR_ENRTY_FAIL || reason == MSHR_MERGE_ENRTY_FAIL) li.rf_mshr++; else li.rf_other++;
+  if (reason == MSHR_ENRTY_FAIL || reason == MSHR_MERGE_ENRTY_FAIL) {
+    li.rf_mshr++;
+    if (reason == MSHR_ENRTY_FAIL) li.rf_ent++; else li.rf_mrg++;
+    int sm = xsm_sm_id(name);
+    li.sum_conc_rf += __builtin_popcount((unsigned)(li.inflight & ~(1u << sm)));
+  } else li.rf_other++;
   return 0;
+}
+// entry 回填（MSHR 釋放）時呼叫：記錄占用時間、最大合併數，並清掉 in-flight 標記
+static inline void xsm_note_fill(const std::string &name, unsigned long long addr, unsigned long long life, unsigned peak) {
+  if (!xsm_is_l1d(name)) return;
+  std::unordered_map<unsigned long long, xsm_line_t>::iterator it = g_xsm.lines.find(addr);
+  if (it == g_xsm.lines.end()) return;
+  xsm_line_t &li = it->second;
+  li.inflight &= (unsigned short)~(1u << xsm_sm_id(name));
+  li.n_fill++; li.sum_life += life; li.sum_peak += peak;
 }
 // ===== end XSM =====
 
@@ -226,6 +267,7 @@ static inline int mshr_note_fill(const std::string &name, unsigned long long add
   if (a.max_merge && pk >= a.max_merge) a.at_max++;
   int pb = pk <= 1 ? 0 : pk == 2 ? 1 : pk <= 4 ? 2 : pk <= 8 ? 3 : pk <= 16 ? 4 : pk <= 32 ? 5 : 6;
   a.peak_hist[pb]++;
+  xsm_note_fill(name, addr, life, pk);
   rit->second.erase(it);
   return 0;
 }

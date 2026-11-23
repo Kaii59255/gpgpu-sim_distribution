@@ -315,25 +315,38 @@ static inline void xsm_note_evict(const std::string &name, unsigned long long vi
   std::unordered_map<unsigned long long, xsm_line_t>::iterator it = g_xsm.lines.find(victim);
   if (it != g_xsm.lines.end()) it->second.evmask |= (unsigned short)(1u << xsm_sm_id(name));
 }
-// XSM4：L1D 送出新 miss（新配置 MSHR entry）時，若把相鄰 2／4／8 個 SM（依 SM 編號）綁成一組，
-// 同組其他 SM 的 L1D 當下是否已有這條 line（HIT）、或正在等它回來（HIT_RESERVED）。只查不改。
+// XSM4：每次 L1D 讀取（成功的那一次，RF 重試不重複計）分成本地命中、併入自己的 MSHR、新 miss。
+// 新 miss 時，若把相鄰 2／4／8 個 SM（依 SM 編號）綁成一組，同組其他 SM 的 L1D 當下是否已有這條
+// line（HIT，有效）、或正在等它回來（HIT_RESERVED，在途）。只查不改。
 static tag_array *g_x4_tag[16];
 struct x4_stat_t {
   unsigned long long n, c[4][3];  // [組大小 2/4/8/全部][0 有效、1 等待中、2 都沒有]
   unsigned long long hit_cnt[4];  // 「有效」時，同組中有幾個 SM 有這條 line 的總和
+  unsigned long long reads, local_hit;  // 成功的 L1D 讀取次數、其中本地命中
   x4_stat_t() { memset(this, 0, sizeof(*this)); }
   ~x4_stat_t() {
-    if (!n) return;
+    if (!reads) return;
+    unsigned long long pend = reads - local_hit >= n ? reads - local_hit - n : 0;
+    printf("XSM4_LOCAL L1D reads=%llu local_hit=%llu local_pending=%llu new_miss=%llu local_hit_pct=%.2f local_pending_pct=%.2f new_miss_pct=%.2f\n",
+           reads, local_hit, pend, n, 100.0 * local_hit / reads, 100.0 * pend / reads, 100.0 * n / reads);
     static const char *gn[4] = {"2", "4", "8", "all"};
     for (int k = 0; k < 4; k++)
-      printf("XSM4_GROUP L1D group=%s misses=%llu neighbor_valid=%llu neighbor_pending=%llu none=%llu valid_pct=%.2f pending_pct=%.2f avg_holders=%.3f\n",
-             gn[k], n, c[k][0], c[k][1], c[k][2], 100.0 * c[k][0] / n, 100.0 * c[k][1] / n,
+      printf("XSM4_GROUP L1D group=%s new_miss=%llu neighbor_valid=%llu neighbor_pending=%llu none=%llu valid_pct_of_miss=%.2f pending_pct_of_miss=%.2f valid_pct_of_reads=%.2f pending_pct_of_reads=%.2f avg_holders=%.3f\n",
+             gn[k], n, c[k][0], c[k][1], c[k][2],
+             n ? 100.0 * c[k][0] / n : 0.0, n ? 100.0 * c[k][1] / n : 0.0,
+             100.0 * c[k][0] / reads, 100.0 * c[k][1] / reads,
              c[k][0] ? (double)hit_cnt[k] / c[k][0] : 0.0);
   }
 };
 static x4_stat_t g_x4;
+// 每次 L1D 讀取的最終結果（RF 不計，等重試成功時才計）
+static inline void x4_note_read(const std::string &name, bool wr, enum cache_request_status probe, enum cache_request_status acc) {
+  if (wr || acc == RESERVATION_FAIL || !xsm_is_l1d(name)) return;
+  g_x4.reads++;
+  if (probe == HIT) g_x4.local_hit++;
+}
 static inline void x4_note_miss(const std::string &name, tag_array *self, new_addr_type blk, mem_fetch *mf) {
-  if (!xsm_is_l1d(name)) return;
+  if (mf->is_write() || !xsm_is_l1d(name)) return;
   int sm = xsm_sm_id(name);
   g_x4_tag[sm] = self;
   int st[16];  // 0 有效、1 等待中、2 沒有
@@ -2409,6 +2422,7 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
       m_tag_array->probe(block_addr, cache_index, mf, mf->is_write(), true);
   enum cache_request_status access_status =
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
+  x4_note_read(m_name, wr, probe_status, access_status);  // XSM4
   m_stats.inc_stats(mf->get_access_type(),
                     m_stats.select_stats_status(probe_status, access_status),
                     mf->get_streamID());

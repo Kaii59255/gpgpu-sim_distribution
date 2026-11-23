@@ -42,6 +42,9 @@
 #include <vector>
 #include <cstdio>
 #include <cctype>
+#include <cstdlib>
+// XSM3：這個 cycle 哪些 SM 的 L1D 發生過 RF（shader.cc 每個 cycle 讀取後清除）
+unsigned char g_xrf_flag[256];
 struct rf_counter_t {
   std::map<std::string, std::vector<unsigned long long> > by_cache;
   ~rf_counter_t() {
@@ -66,6 +69,10 @@ static inline int rf_count(const std::string &name, int reason) {
   std::vector<unsigned long long> &v = g_rf_counter.by_cache[name];
   if (v.empty()) v.assign(NUM_CACHE_RESERVATION_FAIL_STATUS, 0);
   v[reason]++;
+  if (name.size() > 4 && name.compare(0, 4, "L1D_") == 0) {
+    int id = atoi(name.c_str() + 4);
+    if (id >= 0 && id < 256) g_xrf_flag[id] = 1;
+  }
   return 0;
 }
 // ===== end instrumentation =====
@@ -140,18 +147,34 @@ struct xsm_line_t {
   unsigned long long sum_life, sum_peak;   // entry 占用時間與最大合併數的總和
   unsigned long long sum_conc_alloc;  // 配置 entry 時，其他 SM 同時在等的數量總和
   unsigned long long sum_conc_rf;     // 發生 MSHR RF 時，其他 SM 同時在等的數量總和
+  // XSM3
+  unsigned short evmask;              // 哪些 SM 的 L1D 把這條 line 逐出後還沒再請求
+  unsigned n_occ90;                   // 配置 entry 時（加入前）MSHR 占用 >= 90% 的次數
+  unsigned long long sum_occ;         // 配置 entry 時（加入前）MSHR 占用數的總和
+  unsigned n_lat[3];                  // 延遲拆解筆數：0 L2 命中、1 併入 L2 未完成的 miss、2 自己送到 DRAM
+  unsigned long long sum_seg[6];      // 各段時間總和：l1q、up、l2、dram、l2fill、ret
+  unsigned long long sum_l2rf;        // 在 L2 被擋下的次數總和
   xsm_line_t() { memset(this, 0, sizeof(*this)); }
 };
 struct xsm_stat_t {
   std::unordered_map<unsigned long long, xsm_line_t> lines;
   unsigned long long n_req, n_first, n_cross, n_self, c100, c500, c2000, c10000, cgt;
-  xsm_stat_t() : n_req(0), n_first(0), n_cross(0), n_self(0), c100(0), c500(0), c2000(0), c10000(0), cgt(0) {}
+  // XSM3：逐出與重抓
+  unsigned long long n_evict, n_after_evict, n_after_evict_self, sum_reuse_evict, n_repeat_noevict;
+  // XSM3：延遲拆解（依 L2 結果分 3 類 + 無法分類）
+  unsigned long long lat_n[3], lat_sum[3][6], lat_l2rf[3], lat_bad;
+  xsm_stat_t() : n_req(0), n_first(0), n_cross(0), n_self(0), c100(0), c500(0), c2000(0), c10000(0), cgt(0) {
+    n_evict = n_after_evict = n_after_evict_self = sum_reuse_evict = n_repeat_noevict = lat_bad = 0;
+    memset(lat_n, 0, sizeof(lat_n)); memset(lat_sum, 0, sizeof(lat_sum)); memset(lat_l2rf, 0, sizeof(lat_l2rf));
+  }
   ~xsm_stat_t() {
     if (n_req == 0) return;
     unsigned long long dl[6] = {0,0,0,0,0,0}, dq[6] = {0,0,0,0,0,0}, dm[6] = {0,0,0,0,0,0}, dof[6] = {0,0,0,0,0,0};
     unsigned long long none_m = 0, none_o = 0;
     unsigned long long de[6] = {0,0,0,0,0,0}, dg[6] = {0,0,0,0,0,0}, dn[6] = {0,0,0,0,0,0}, dli[6] = {0,0,0,0,0,0},
                        dpk[6] = {0,0,0,0,0,0}, dca[6] = {0,0,0,0,0,0}, dcr[6] = {0,0,0,0,0,0};
+    unsigned long long d3occ[6] = {0,0,0,0,0,0}, d3o90[6] = {0,0,0,0,0,0}, d3n[3][6], d3seg[6][6], d3rf[6] = {0,0,0,0,0,0};
+    memset(d3n, 0, sizeof(d3n)); memset(d3seg, 0, sizeof(d3seg));
     std::unordered_map<unsigned long long, xsm_line_t>::iterator it;
     for (it = lines.begin(); it != lines.end(); ++it) {
       const xsm_line_t &li = it->second;
@@ -161,6 +184,9 @@ struct xsm_stat_t {
       dl[b]++; dq[b] += li.req; dm[b] += li.rf_mshr; dof[b] += li.rf_other;
       de[b] += li.rf_ent; dg[b] += li.rf_mrg; dn[b] += li.n_fill; dli[b] += li.sum_life;
       dpk[b] += li.sum_peak; dca[b] += li.sum_conc_alloc; dcr[b] += li.sum_conc_rf;
+      d3occ[b] += li.sum_occ; d3o90[b] += li.n_occ90; d3rf[b] += li.sum_l2rf;
+      for (int k = 0; k < 3; k++) d3n[k][b] += li.n_lat[k];
+      for (int k = 0; k < 6; k++) d3seg[k][b] += li.sum_seg[k];
     }
     printf("XSM_REQ L1D n_req=%llu n_first=%llu n_cross=%llu n_self_only=%llu cross_le100=%llu cross_101_500=%llu cross_501_2000=%llu cross_2001_10000=%llu cross_gt10000=%llu lines=%llu\n", n_req, n_first, n_cross, n_self, c100, c500, c2000, c10000, cgt, (unsigned long long)lines.size());
     printf("XSM_DEG_LINES L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", dl[0], dl[1], dl[2], dl[3], dl[4], dl[5]);
@@ -180,6 +206,49 @@ struct xsm_stat_t {
            XSM2_AVG(dca, dq, 0), XSM2_AVG(dca, dq, 1), XSM2_AVG(dca, dq, 2), XSM2_AVG(dca, dq, 3), XSM2_AVG(dca, dq, 4), XSM2_AVG(dca, dq, 5));
     printf("XSM2_CONC_RF L1D d1=%.3f d2=%.3f d3_4=%.3f d5_8=%.3f d9_14=%.3f d15=%.3f\n",
            XSM2_AVG(dcr, dm, 0), XSM2_AVG(dcr, dm, 1), XSM2_AVG(dcr, dm, 2), XSM2_AVG(dcr, dm, 3), XSM2_AVG(dcr, dm, 4), XSM2_AVG(dcr, dm, 5));
+    // XSM3 輸出
+    {
+      unsigned long long dlat[6];
+      for (int b = 0; b < 6; b++) dlat[b] = d3n[0][b] + d3n[1][b] + d3n[2][b];
+#define X3AVG(a, n, i) ((n)[i] ? (double)(a)[i] / (n)[i] : 0.0)
+#define X3LINE(tag, a, n) printf(tag " L1D d1=%.2f d2=%.2f d3_4=%.2f d5_8=%.2f d9_14=%.2f d15=%.2f\n", \
+        X3AVG(a, n, 0), X3AVG(a, n, 1), X3AVG(a, n, 2), X3AVG(a, n, 3), X3AVG(a, n, 4), X3AVG(a, n, 5))
+      X3LINE("XSM3_OCC_ALLOC", d3occ, dq);
+      X3LINE("XSM3_OCC90_FRAC", d3o90, dq);
+      printf("XSM3_L2HIT L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", d3n[0][0], d3n[0][1], d3n[0][2], d3n[0][3], d3n[0][4], d3n[0][5]);
+      printf("XSM3_L2PEND L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", d3n[1][0], d3n[1][1], d3n[1][2], d3n[1][3], d3n[1][4], d3n[1][5]);
+      printf("XSM3_L2DRAM L1D d1=%llu d2=%llu d3_4=%llu d5_8=%llu d9_14=%llu d15=%llu\n", d3n[2][0], d3n[2][1], d3n[2][2], d3n[2][3], d3n[2][4], d3n[2][5]);
+      X3LINE("XSM3_SEG_L1Q", d3seg[0], dlat);
+      X3LINE("XSM3_SEG_UP", d3seg[1], dlat);
+      X3LINE("XSM3_SEG_L2", d3seg[2], dlat);
+      X3LINE("XSM3_SEG_DRAM", d3seg[3], d3n[2]);
+      X3LINE("XSM3_SEG_L2FILL", d3seg[4], d3n[2]);
+      X3LINE("XSM3_SEG_RET", d3seg[5], dlat);
+      X3LINE("XSM3_L2RF", d3rf, dlat);
+#undef X3LINE
+#undef X3AVG
+      static const char *cls[3] = {"l2hit", "l2pend", "dram"};
+      unsigned long long tn = 0, ts[6] = {0,0,0,0,0,0}, tr = 0;
+      for (int k = 0; k < 3; k++) {
+        unsigned long long n = lat_n[k];
+        double t = 0;
+        for (int j = 0; j < 6; j++) { t += lat_sum[k][j]; ts[j] += lat_sum[k][j]; }
+        tn += n; tr += lat_l2rf[k];
+#define X3A(v) (n ? (double)(v) / n : 0.0)
+        printf("LAT_SEG L1D class=%s n=%llu l1q=%.1f up=%.1f l2=%.1f dram=%.1f l2fill=%.1f ret=%.1f total=%.1f l2rf=%.3f\n", cls[k], n,
+               X3A(lat_sum[k][0]), X3A(lat_sum[k][1]), X3A(lat_sum[k][2]), X3A(lat_sum[k][3]), X3A(lat_sum[k][4]), X3A(lat_sum[k][5]),
+               X3A(t), X3A(lat_l2rf[k]));
+#undef X3A
+      }
+      double tt = 0;
+      for (int j = 0; j < 6; j++) tt += ts[j];
+#define X3A(v) (tn ? (double)(v) / tn : 0.0)
+      printf("LAT_SEG L1D class=all n=%llu l1q=%.1f up=%.1f l2=%.1f dram=%.1f l2fill=%.1f ret=%.1f total=%.1f l2rf=%.3f bad=%llu\n", tn,
+             X3A(ts[0]), X3A(ts[1]), X3A(ts[2]), X3A(ts[3]), X3A(ts[4]), X3A(ts[5]), X3A(tt), X3A(tr), lat_bad);
+#undef X3A
+      printf("XSM3_REUSE L1D evictions=%llu req_after_evict=%llu after_evict_self_only=%llu avg_reuse_after_evict=%.1f repeat_without_evict=%llu\n",
+             n_evict, n_after_evict, n_after_evict_self, n_after_evict ? (double)sum_reuse_evict / n_after_evict : 0.0, n_repeat_noevict);
+    }
 #undef XSM2_AVG
   }
 };
@@ -190,12 +259,21 @@ static inline int xsm_sm_id(const std::string &n) {
   for (int i = (int)n.size() - 1; i >= 0 && n[i] >= '0' && n[i] <= '9'; --i) { v += (n[i] - '0') * mul; mul *= 10; }
   return v > 15 ? 15 : v;
 }
-static inline int xsm_note_req(const std::string &name, unsigned long long addr, unsigned t) {
+static inline int xsm_note_req(const std::string &name, unsigned long long addr, unsigned t, unsigned used_before, unsigned cap) {
   if (!xsm_is_l1d(name)) return 0;
   int sm = xsm_sm_id(name);
   xsm_line_t &li = g_xsm.lines[addr];
   g_xsm.n_req++;
   unsigned others = li.mask & ~(1u << sm);
+  // XSM3：配置時的 MSHR 占用；這個 SM 之前要過這條 line 時，分成「被逐出後重抓」與「沒有逐出紀錄」
+  li.sum_occ += used_before;
+  if (cap && used_before * 10 >= cap * 9) li.n_occ90++;
+  if (li.evmask & (1u << sm)) {
+    g_xsm.n_after_evict++;
+    if (!others) g_xsm.n_after_evict_self++;
+    g_xsm.sum_reuse_evict += (unsigned)(t - li.tl[sm]);
+    li.evmask &= (unsigned short)~(1u << sm);
+  } else if (li.mask & (1u << sm)) g_xsm.n_repeat_noevict++;
   if (li.mask == 0) g_xsm.n_first++;
   else if (others) {
     g_xsm.n_cross++;
@@ -230,17 +308,24 @@ static inline void xsm_note_fill(const std::string &name, unsigned long long add
   li.inflight &= (unsigned short)~(1u << xsm_sm_id(name));
   li.n_fill++; li.sum_life += life; li.sum_peak += peak;
 }
+// XSM3：L1D 配置新 line 時逐出了一條有效的 line
+static inline void xsm_note_evict(const std::string &name, unsigned long long victim) {
+  if (!xsm_is_l1d(name)) return;
+  g_xsm.n_evict++;
+  std::unordered_map<unsigned long long, xsm_line_t>::iterator it = g_xsm.lines.find(victim);
+  if (it != g_xsm.lines.end()) it->second.evmask |= (unsigned short)(1u << xsm_sm_id(name));
+}
 // ===== end XSM =====
 
 static inline bool mshr_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
-static inline int mshr_note_add(const std::string &name, unsigned long long addr, unsigned t, unsigned merged_now, unsigned max_merge) {
+static inline int mshr_note_add(const std::string &name, unsigned long long addr, unsigned t, unsigned merged_now, unsigned max_merge, unsigned used_after, unsigned cap) {
   if (!mshr_is_l1d(name)) return 0;
   mshr_acc_t &a = g_mshr_stat.acc[name];
   a.max_merge = max_merge;
   mshr_rec_map_t &r = g_mshr_stat.rec[name];
   if (merged_now <= 1) {
     a.n_new++;
-    xsm_note_req(name, addr, t);
+    xsm_note_req(name, addr, t, used_after ? used_after - 1 : 0, cap);
     mshr_rec_t x; x.t0 = t; x.peak = 1;
     r[addr] = x;
   } else {
@@ -270,6 +355,38 @@ static inline int mshr_note_fill(const std::string &name, unsigned long long add
   xsm_note_fill(name, addr, life, pk);
   rit->second.erase(it);
   return 0;
+}
+// XSM3：entry 回填時，用「最後回來的 sector」（關鍵路徑）的時間戳拆解延遲；須在 mshr_note_fill 之前呼叫
+static inline void lat_note(const std::string &name, unsigned long long blk, mem_fetch *orig, mem_fetch *crit, unsigned t) {
+  if (!mshr_is_l1d(name)) return;
+  std::map<std::string, mshr_rec_map_t>::iterator rit = g_mshr_stat.rec.find(name);
+  if (rit == g_mshr_stat.rec.end()) return;
+  mshr_rec_map_t::iterator it = rit->second.find(blk);
+  if (it == rit->second.end()) return;
+  unsigned long long A = it->second.t0, T = t;
+  unsigned long long Q = orig->m_xt[IN_ICNT_TO_MEM];
+  unsigned long long I = crit->m_xt[IN_PARTITION_ICNT_TO_L2_QUEUE];
+  unsigned long long D = crit->m_xt[IN_PARTITION_DRAM_LATENCY_QUEUE];
+  unsigned long long R = crit->m_xt[IN_PARTITION_DRAM_TO_L2_QUEUE];
+  unsigned long long H = crit->m_xt[IN_PARTITION_L2_TO_ICNT_QUEUE];
+  bool ok = Q && I && H && A <= Q && Q <= I && I <= H && H <= T;
+  if (D) ok = ok && R && I <= D && D <= R && R <= H;
+  if (!ok) { g_xsm.lat_bad++; return; }
+  int k = D ? 2 : (crit->m_l2res == HIT ? 0 : 1);
+  unsigned long long seg[6];
+  seg[0] = Q - A;                 // L1 miss queue 等待
+  seg[1] = I - Q;                 // 上游：網路 + ROP 延遲
+  seg[2] = (D ? D : H) - I;       // L2：排隊與存取（L2 命中／等待未完成的 L2 miss 時算到回應為止）
+  seg[3] = D ? R - D : 0;         // DRAM（含 DRAM 排隊）
+  seg[4] = D ? H - R : 0;         // DRAM 回來後到 L2 送出回應
+  seg[5] = T - H;                 // 回程：L2 到 SM
+  g_xsm.lat_n[k]++; g_xsm.lat_l2rf[k] += crit->m_l2rf;
+  for (int j = 0; j < 6; j++) g_xsm.lat_sum[k][j] += seg[j];
+  std::unordered_map<unsigned long long, xsm_line_t>::iterator li = g_xsm.lines.find(blk);
+  if (li != g_xsm.lines.end()) {
+    li->second.n_lat[k]++; li->second.sum_l2rf += crit->m_l2rf;
+    for (int j = 0; j < 6; j++) li->second.sum_seg[j] += seg[j];
+  }
 }
 static inline int mshr_note_cycle(const std::string &name, unsigned used, unsigned cap) {
   if (!mshr_is_l1d(name)) return 0;
@@ -1487,6 +1604,7 @@ void baseline_cache::cycle() {
 /// Interface for response from lower memory level (model bandwidth restictions
 /// in caller)
 void baseline_cache::fill(mem_fetch *mf, unsigned time) {
+  mem_fetch *xcrit = mf;  // XSM3：最後回來的 sector（關鍵路徑），延後刪除
   if (m_config.m_mshr_type == SECTOR_ASSOC) {
     assert(mf->get_original_mf());
     extra_mf_fields_lookup::iterator e =
@@ -1499,9 +1617,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
       delete mf;
       return;
     } else {
-      mem_fetch *temp = mf;
       mf = mf->get_original_mf();
-      delete temp;
     }
   }
 
@@ -1517,6 +1633,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   } else
     abort();
   bool has_atomic = false;
+  lat_note(m_name, e->second.m_block_addr, mf, xcrit, time);
   m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
   if (has_atomic) {
     assert(m_config.m_alloc_policy == ON_MISS);
@@ -1531,6 +1648,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   }
   m_extra_mf_fields.erase(mf);
   m_bandwidth_management.use_fill_port(mf);
+  if (xcrit != mf) delete xcrit;  // XSM3：原本在上面刪除，延後到這裡
 }
 
 /// Checks if mf is waiting to be filled by lower memory level
@@ -1625,18 +1743,23 @@ void baseline_cache::send_read_request(new_addr_type addr,
     else
       m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
 
-    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge);
+    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge, m_mshrs.num_used(), m_config.m_mshr_entries);
     m_stats.inc_stats(mf->get_access_type(), MSHR_HIT, mf->get_streamID());
     do_miss = true;
 
   } else if (!mshr_hit && mshr_avail &&
              (m_miss_queue.size() < m_config.m_miss_queue_size)) {
+    // XSM3：配置前看被選中的 line，若仍有效就是被逐出
+    if (mshr_is_l1d(m_name) && m_config.m_alloc_policy == ON_MISS) {
+      cache_block_t *vb = m_tag_array->get_block(cache_index);
+      if (vb->is_valid_line() || vb->is_modified_line()) xsm_note_evict(m_name, vb->m_block_addr);
+    }
     if (read_only)
       m_tag_array->access(block_addr, time, cache_index, mf);
     else
       m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
 
-    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge);
+    m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge, m_mshrs.num_used(), m_config.m_mshr_entries);
     m_extra_mf_fields[mf] = extra_mf_fields(
         mshr_addr, mf->get_addr(), cache_index, mf->get_data_size(), m_config);
     mf->set_data_size(m_config.get_atom_sz());

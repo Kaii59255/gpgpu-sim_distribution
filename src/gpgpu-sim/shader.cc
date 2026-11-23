@@ -50,6 +50,26 @@
 #include "stat-tool.h"
 #include "traffic_breakdown.h"
 #include "visualizer.h"
+#include <cstring>
+
+// ===== XSM3：SM occupancy 與「L1D RF 當下還能不能發射」（instrumentation，只記錄）=====
+extern unsigned char g_xrf_flag[256];
+struct xocc_stat_t {
+  unsigned long long samples, sum_cta, sum_warps, issue_cycles, rf_cycles, rf_issue_cycles;
+  unsigned long long issued[256];
+  xocc_stat_t() { memset(this, 0, sizeof(*this)); }
+  ~xocc_stat_t() {
+    if (!samples) return;
+    unsigned long long nr = samples - rf_cycles, ni = issue_cycles - rf_issue_cycles;
+    printf("OCC_SM active_cycles=%llu avg_cta=%.3f avg_warps=%.3f issue_cycle_pct=%.2f\n", samples,
+           (double)sum_cta / samples, (double)sum_warps / samples, issue_cycles * 100.0 / samples);
+    printf("RF_HIDE L1D rf_cycles=%llu rf_cycles_with_issue=%llu rf_issue_pct=%.2f norf_cycles=%llu norf_issue_pct=%.2f\n",
+           rf_cycles, rf_issue_cycles, rf_cycles ? rf_issue_cycles * 100.0 / rf_cycles : 0.0, nr, nr ? ni * 100.0 / nr : 0.0);
+    fflush(stdout);
+  }
+};
+static xocc_stat_t g_xocc;
+// ===== end XSM3 =====
 
 #define PRIORITIZE_MSHR_OVER_WB 1
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
@@ -1049,6 +1069,7 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
       m_warp[warp_id]->get_dynamic_warp_id(), sch_id,
       m_warp[warp_id]->get_streamID());  // dynamic instruction information
   m_stats->shader_cycle_distro[2 + (*pipe_reg)->active_count()]++;
+  g_xocc.issued[m_sid & 255]++;  // XSM3
   func_exec_inst(**pipe_reg);
 
   // Add LDGSTS instructions into a buffer
@@ -3668,7 +3689,15 @@ void shader_core_ctx::cycle() {
   writeback();
   execute();
   read_operands();
+  unsigned long long xiss0 = g_xocc.issued[m_sid & 255];  // XSM3
   issue();
+  {  // XSM3：L1D 的 RF 發生在 execute()（ldst_unit），所以這裡讀得到本 cycle 的旗標
+    bool iss = g_xocc.issued[m_sid & 255] != xiss0;
+    unsigned char &rf = g_xrf_flag[m_sid & 255];
+    g_xocc.samples++; g_xocc.sum_cta += m_n_active_cta; g_xocc.sum_warps += m_active_warps;
+    if (iss) g_xocc.issue_cycles++;
+    if (rf) { g_xocc.rf_cycles++; if (iss) g_xocc.rf_issue_cycles++; rf = 0; }
+  }
   for (unsigned int i = 0; i < m_config->inst_fetch_throughput; ++i) {
     decode();
     fetch();

@@ -27,6 +27,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include "mem_fetch.h"
+#include <cstring>
 #include "gpu-sim.h"
 #include "mem_latency_stat.h"
 #include "shader.h"
@@ -68,6 +69,9 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   m_timestamp2 = 0;
   m_status = MEM_FETCH_INITIALIZED;
   m_status_change = cycle;
+  memset(m_xt, 0, sizeof(m_xt));  // XSM3
+  m_l2res = 0xff;
+  m_l2rf = 0;
   m_mem_config = config;
   icnt_flit_size = config->icnt_flit_size;
   original_mf = m_original_mf;
@@ -112,6 +116,8 @@ void mem_fetch::set_status(enum mem_fetch_status status,
                            unsigned long long cycle) {
   m_status = status;
   m_status_change = cycle;
+  if ((unsigned)status < NUM_MEM_REQ_STAT && m_xt[status] == 0)
+    m_xt[status] = cycle;  // XSM3：記錄第一次進入此狀態的時間
 }
 
 bool mem_fetch::isatomic() const {

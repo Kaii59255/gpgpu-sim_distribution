@@ -529,6 +529,11 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
                                   m_memcpy_cycle_offset,
                               events);
+        // XSM3（instrumentation）：記錄 L2 的結果與被擋下的次數
+        if (status == RESERVATION_FAIL)
+          mf->m_l2rf++;
+        else if (mf->m_l2res == 0xff)
+          mf->m_l2res = (unsigned char)status;
         bool write_sent = was_write_sent(events);
         bool read_sent = was_read_sent(events);
         MEM_SUBPART_DPRINTF("Probing L2 cache Address=%llx, status=%u\n",

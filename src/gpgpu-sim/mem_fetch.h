@@ -130,6 +130,11 @@ class mem_fetch {
   mem_fetch *get_original_mf() { return original_mf; }
   mem_fetch *get_original_wr_mf() { return original_wr_mf; }
 
+  // ===== XSM3 延遲拆解（instrumentation，只記錄、不影響模擬）=====
+  unsigned long long m_xt[NUM_MEM_REQ_STAT];  // 第一次進入各狀態的 cycle（0 = 沒進過）
+  unsigned char m_l2res;  // L2 第一次接受此請求時的結果（cache_request_status；0xff = 未記錄）
+  unsigned m_l2rf;        // 在 L2 被 reservation fail 擋下的次數
+
  private:
   // request source information
   unsigned m_request_uid;

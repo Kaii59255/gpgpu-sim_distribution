@@ -315,6 +315,48 @@ static inline void xsm_note_evict(const std::string &name, unsigned long long vi
   std::unordered_map<unsigned long long, xsm_line_t>::iterator it = g_xsm.lines.find(victim);
   if (it != g_xsm.lines.end()) it->second.evmask |= (unsigned short)(1u << xsm_sm_id(name));
 }
+// XSM4：L1D 送出新 miss（新配置 MSHR entry）時，若把相鄰 2／4／8 個 SM（依 SM 編號）綁成一組，
+// 同組其他 SM 的 L1D 當下是否已有這條 line（HIT）、或正在等它回來（HIT_RESERVED）。只查不改。
+static tag_array *g_x4_tag[16];
+struct x4_stat_t {
+  unsigned long long n, c[4][3];  // [組大小 2/4/8/全部][0 有效、1 等待中、2 都沒有]
+  unsigned long long hit_cnt[4];  // 「有效」時，同組中有幾個 SM 有這條 line 的總和
+  x4_stat_t() { memset(this, 0, sizeof(*this)); }
+  ~x4_stat_t() {
+    if (!n) return;
+    static const char *gn[4] = {"2", "4", "8", "all"};
+    for (int k = 0; k < 4; k++)
+      printf("XSM4_GROUP L1D group=%s misses=%llu neighbor_valid=%llu neighbor_pending=%llu none=%llu valid_pct=%.2f pending_pct=%.2f avg_holders=%.3f\n",
+             gn[k], n, c[k][0], c[k][1], c[k][2], 100.0 * c[k][0] / n, 100.0 * c[k][1] / n,
+             c[k][0] ? (double)hit_cnt[k] / c[k][0] : 0.0);
+  }
+};
+static x4_stat_t g_x4;
+static inline void x4_note_miss(const std::string &name, tag_array *self, new_addr_type blk, mem_fetch *mf) {
+  if (!xsm_is_l1d(name)) return;
+  int sm = xsm_sm_id(name);
+  g_x4_tag[sm] = self;
+  int st[16];  // 0 有效、1 等待中、2 沒有
+  for (int o = 0; o < 16; o++) {
+    st[o] = 2;
+    if (o == sm || !g_x4_tag[o]) continue;
+    unsigned idx;
+    enum cache_request_status s = g_x4_tag[o]->probe(blk, idx, mf, false, true);
+    if (s == HIT) st[o] = 0; else if (s == HIT_RESERVED) st[o] = 1;
+  }
+  static const int G[4] = {2, 4, 8, 16};
+  g_x4.n++;
+  for (int k = 0; k < 4; k++) {
+    int best = 2; unsigned holders = 0;
+    for (int o = 0; o < 16; o++) {
+      if (o / G[k] != sm / G[k]) continue;
+      if (st[o] == 0) holders++;
+      if (st[o] < best) best = st[o];
+    }
+    g_x4.c[k][best]++;
+    if (best == 0) g_x4.hit_cnt[k] += holders;
+  }
+}
 // ===== end XSM =====
 
 static inline bool mshr_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
@@ -1754,6 +1796,7 @@ void baseline_cache::send_read_request(new_addr_type addr,
       cache_block_t *vb = m_tag_array->get_block(cache_index);
       if (vb->is_valid_line() || vb->is_modified_line()) xsm_note_evict(m_name, vb->m_block_addr);
     }
+    x4_note_miss(m_name, m_tag_array, block_addr, mf);  // XSM4
     if (read_only)
       m_tag_array->access(block_addr, time, cache_index, mf);
     else

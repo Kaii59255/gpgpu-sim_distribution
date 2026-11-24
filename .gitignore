@@ -62,3 +62,7 @@ accel-sim-framework/
 gpu-app-collection/
 
 setup
+
+# AOCI agent host integration (machine-bound; do not commit)
+.mcp.json
+.mcp.json.backup.*

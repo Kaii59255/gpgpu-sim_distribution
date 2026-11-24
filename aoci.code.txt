@@ -1,0 +1,162 @@
+#AOCI-CODE-VOLUME: 1
+
+===/<repository>/===
+.clang-format[XV2T]: F:clang-format风格设定，Google基础、80列、Attach大括号 | R:- | A:- | S:-
+.gdbinit[XO3T]: F:gdb调试宏：dp/dpc打印SM流水线状态、dm打印内存子系统、ptxdis反汇编PTX | R:- | A:dp,dpc,dm,ptxdis | S:-
+.gitattributes[FV1T]: F:统一所有文本文件为LF行尾 | R:- | A:- | S:-
+.gitignore[FV2T]: F:忽略编辑器暂存、flex/bison生成档、build与lib输出、log和.o；aoci加入.mcp.json | R:- | A:- | S:-
+.travis.yml[OQ1T]: F:旧Travis CI：以docker对GTX480/TITANV配置跑回归，已被GitHub Actions取代 | R:- | A:- | S:-
+AGENTS.md[SZ3S]: F:aoci生成的Agent说明区块，规定仓库认知索引的读取与维护流程 | R:- | A:- | S:-
+CHANGES[SZ2L]: F:GPGPU-Sim各版本变更纪录，4.2.0加入AccelWattch，4.1.0加入L1写分配与可调自适应缓存 | R:- | A:- | S:-
+CMakeLists.txt[OV6S]: F:CMake顶层构建：编出libcudart共享库与entrypoint静态库，链接cuda、ptxsim、gpgpusim、intersim，安装到lib/<gcc>/<cuda>/<mode>并建各版本软链 | R:code:gpgpusim_check.cmake,code:gpgpusim_gen_build_string.cmake,code:gpgpusim_gen_setup_environment.cmake,code:libcuda/CMakeLists.txt | A:cudart,entrypoint | S:-
+COPYRIGHT[SZ1T]: F:UBC的BSD式授权声明 | R:- | A:- | S:-
+Makefile[OV7M]: F:主Makefile：检查setup_environment与nvcc后，编译cuda-sim、gpgpu-sim、intersim2、libcuda并链接成libcudart.so/.dylib，另可选OpenCL与AccelWattch | R:code:libcuda/Makefile | A:gpgpusim,clean | S:必须先source setup_environment，否则以101退出；DEBUG由GPGPUSIM_CONFIG路径是否为debug决定，输出放在lib/gcc-X/cuda-Y/release或debug
+README.md[SZ4L]: F:GPGPU-Sim说明：历史与引用、依赖安装、构建、执行方式、贡献与回归除错 | R:- | A:- | S:-
+bitbucket-pipelines.yml[OQ1T]: F:旧Bitbucket CI：在docker内构建并跑rodinia功能回归 | R:- | A:- | S:-
+checkpoint.md[SZ3S]: F:checkpoint功能说明：先功能模拟到某点存下全局/局部/共享内存、暂存器与SIMT栈，再以效能模拟续跑 | R:- | A:- | S:-
+format-code.sh[XV2T]: F:对libcuda、src、gpgpu-sim、cuda-sim、accelwattch原始码执行clang-format | R:code:.clang-format | A:- | S:-
+gpgpusim_check.cmake[OV4S]: F:CMake前置检查：需要Git/Bison/Flex/zlib/CUDA，限制CUDA版本不超过11.10，侦测AccelWattch并设定CUDA版本变数 | R:code:gpgpusim_unset_cuda.cmake | A:- | S:-
+gpgpusim_gen_build_string.cmake[OV2T]: F:以git hash与未提交差异数产生build字串，写入detailed_version | R:- | A:- | S:-
+gpgpusim_gen_setup_environment.cmake[OV3T]: F:CMake产生setup脚本，设定GPGPUSIM_ROOT、CUDA路径、PTX相关环境变数与LD/DYLD_LIBRARY_PATH | R:- | A:- | S:-
+gpgpusim_install.cmake[OV1T]: F:安装步骤占位，只有TODO注解 | R:- | A:- | S:-
+gpgpusim_unset_cuda.cmake[OV2T]: F:清除CMake快取中的CUDA工具与函式库变数，强制重新侦测 | R:- | A:- | S:-
+linux-so-version.txt[OV2T]: F:Linux链接版本脚本，让libcudart.so对外宣称9.0到11.0及libcuda.so.1的符号版本 | R:- | A:- | S:-
+new[OQ1T]: F:旧回归指令备忘：在docker内以CUDA 4.2建置并跑GTX480的rodinia回归 | R:- | A:- | S:-
+run-clang-format.py[XQ3M]: F:clang-format包装脚本，平行检查多个档案并输出diff与回传码，供CI格式检查 | R:code:.clang-format | A:main | S:-
+setup_environment[OV7S]: F:建置与执行前必须source的环境脚本：设GPGPUSIM_ROOT、CUDA版本、GPGPUSIM_CONFIG(release/debug)、PTX相关环境变数与LD_LIBRARY_PATH | R:code:Makefile | A:- | S:CUDA>=6.0时设PTX_SIM_USE_PTX_FILE等让模拟器读PTX档；带debug参数才切到debug函式库路径
+short-tests-accelsim.sh[OQ2T]: F:CI脚本：建置后拉Accel-Sim并以QV100-SASS trace跑rodinia回归 | R:code:setup_environment | A:- | S:-
+short-tests-cmake.sh[OQ2T]: F:CI脚本：以CMake建置安装后用Accel-Sim工具跑指定CONFIG的rodinia回归 | R:code:CMakeLists.txt | A:- | S:-
+short-tests.sh[OQ2T]: F:CI脚本：以Makefile建置后用Accel-Sim工具跑指定CONFIG的rodinia回归 | R:code:setup_environment,code:Makefile | A:- | S:-
+version[FV2T]: F:版本字串定义(4.2.0)，被setup_environment与Makefile读取 | R:- | A:g_gpgpusim_version_string | S:档名version会遮蔽C++标准标头<version>，编译时不可把仓库根加进-I
+version.in[FV1T]: F:CMake产生build字串的样板 | R:- | A:- | S:-
+version_detection.mk[OV3T]: F:Makefile共用：取得GPGPU-Sim版本、git commit与修改数、CUDA与gcc版本 | R:code:version | A:GPGPUSIM_BUILD,CUDART_VERSION,CC_VERSION | S:-
+
+===/<repository>/.github/workflows/===
+accelsim.yml[OQ3T]: F:GitHub Actions：在Accel-Sim容器里跑QV100短回归 | R:- | A:- | S:-
+cmake.yml[OQ3T]: F:GitHub Actions：用CMake构建并对TITANV、QV100、RTX2060等配置跑短回归 | R:code:CMakeLists.txt | A:- | S:-
+main.yml[OQ3S]: F:GitHub Actions主回归：用Makefile构建并对多种GPU配置跑short-tests.sh | R:code:Makefile | A:- | S:-
+sst_integration.yml[OQ2T]: F:GitHub Actions：以SST模式构建并与SST-Core/Elements做整合测试 | R:- | A:- | S:-
+
+===/<repository>/bin/===
+aerialvision.py[XO2T]: F:AerialVision可视化工具启动脚本，加载GPGPUSIM_ROOT/aerialvision模组 | R:- | A:- | S:-
+
+===/<repository>/libcuda/===
+CMakeLists.txt[OV3T]: F:CMake编出cuda静态库：cuda_runtime_api.cc加上bison/flex产生的cuobjdump解析器 | R:- | A:cuda | S:-
+Makefile[OV3S]: F:Makefile编出libcuda.a：cuda_runtime_api.cc与cuobjdump的flex/bison解析器 | R:- | A:libcuda.a | S:-
+cuda_api.h[LI3L]: F:NVIDIA CUDA Driver API标头副本(cuda.h，API版本10010)，提供CU*型别、列举与_v2函式名巨集 | R:- | A:CUresult,CUdevice,cuMemAlloc等 | S:-
+cuda_api_object.h[IB6M]: F:CUDA执行环境物件：装置链表、context(binary与kernel注册)、kernel_config启动参数、cuda_runtime_api(cuobjdump萃取与PTX载入) | R:- | A:_cuda_device_id,CUctx_st,kernel_config,cuda_runtime_api | S:-
+cuda_runtime_api.cc[IB8L]: F:以GPGPU-Sim取代libcudart：实作CUDA Runtime与Driver API(malloc/memcpy/launch/stream/event/texture)，注册fat binary并用cuobjdump萃取PTX，把kernel启动交给模拟器 | R:code:libcuda/cuda_api_object.h,code:libcuda/gpgpu_context.h,code:libcuda/cuobjdump.h,code:src/abstract_hardware_model.h,code:src/cuda-sim/cuda-sim.h | A:cudaMalloc,cudaMemcpy,cudaLaunchKernel,cudaFuncSetCacheConfig,__cudaRegisterFatBinary,cuLaunchKernel | S:cudaFuncSetCacheConfig会让该kernel启动时切换L1D设定，表4.1未设dl1PrefL1/PrefShared时预设为none，L1D被标成停用而L1D统计不印；PTX来源受CUOBJDUMP_SIM_FILE、PTX_SIM_USE_PTX_FILE、PTX_SIM_KERNELFILE环境变数控制
+cuobjdump.h[IB4T]: F:cuobjdump输出的section物件：PTX与ELF/SASS档名、arch与identifier，供解析器建立section清单 | R:- | A:cuobjdumpSection,cuobjdumpELFSection,cuobjdumpPTXSection | S:-
+cuobjdump.l[IB4S]: F:flex词法：切分cuobjdump输出的header、PTX、ELF、SASS行 | R:code:libcuda/cuobjdump.y | A:- | S:-
+cuobjdump.y[IB4S]: F:bison文法：解析cuobjdump输出，把各section的PTX/ELF/SASS写到暂存档并记录identifier | R:code:libcuda/cuobjdump.l,code:libcuda/cuobjdump.h | A:- | S:-
+gpgpu_context.h[CG6T]: F:模拟器全域context：建立cuda_runtime_api、PTX解析器、GPGPUsim_ctx、cuda_sim、device runtime与ptx_stats，并持有各类uid计数与PC到指令对照 | R:code:libcuda/cuda_api_object.h,code:src/cuda-sim/cuda-sim.h,code:src/cuda-sim/cuda_device_runtime.h | A:gpgpu_context | S:-
+
+===/<repository>/scripts/===
+gen_ptxinfo[XV2T]: F:对目录内每个.ptx执行ptxas -v，产生.ptxinfo资源使用资讯 | R:- | A:- | S:-
+
+===/<repository>/src/===
+CMakeLists.txt[OV3T]: F:CMake：把src顶层档编成gpgpusim_entrypoint物件库，并加入cuda-sim、gpgpu-sim、intersim2、accelwattch子目录 | R:code:src/cuda-sim/CMakeLists.txt | A:gpgpusim_entrypoint | S:-
+Makefile[OV3T]: F:编译src顶层.cc并打包libgpgpusim.a，同时递回建置gpgpu-sim子目录 | R:- | A:libgpgpusim.a | S:-
+abstract_hardware_model.cc[DB8L]: F:硬体抽象实作：warp指令的记忆体存取产生与coalescing(依架构切128B line或32B sector)、原子操作、kernel_info与CTA串流、SIMT栈分歧收敛、checkpoint读写 | R:code:src/abstract_hardware_model.h,code:src/cuda-sim/cuda-sim.h | A:warp_inst_t::generate_mem_accesses,warp_inst_t::memory_coalescing_arch,simt_stack::update,kernel_info_t | S:-
+abstract_hardware_model.h[DB9L]: F:功能模拟与时序模拟共用的核心型别：记忆体空间、FuncCache、uarch op、kernel_info_t、simt_stack、mem_access_t、inst_t/warp_inst_t、core_t、register_set | R:code:src/abstract_hardware_model.cc | A:kernel_info_t,warp_inst_t,mem_access_t,memory_space_t,core_t,FuncCache | S:-
+debug.cc[XO3M]: F:互动式除错器：断点、watchpoint与逐步执行指令 | R:code:src/debug.h | A:gpgpu_sim::gpgpu_debug | S:-
+debug.h[XO2T]: F:断点类别brk_pt与除错函式宣告 | R:code:src/debug.cc | A:brk_pt | S:-
+gpgpusim_entrypoint.cc[EW8L]: F:模拟器进入点：建立时序模拟器(读gpgpusim.config)、启动模拟执行绪(循序或并行)、同步与结束模拟、印出模拟时间 | R:code:src/gpgpusim_entrypoint.h,code:src/stream_manager.h,code:src/gpgpu-sim/gpu-sim.h | A:gpgpu_ptx_sim_init_perf,start_sim_thread,synchronize,exit_simulation | S:-
+gpgpusim_entrypoint.h[EW6T]: F:GPGPUsim_ctx宣告：模拟执行绪状态、锁、GPU与stream_manager指标 | R:code:src/gpgpusim_entrypoint.cc | A:GPGPUsim_ctx | S:-
+option_parser.cc[CC5L]: F:设定选项解析：注册各型别选项、读命令列与设定档、印出所有选项值 | R:code:src/option_parser.h | A:option_parser_register,option_parser_cfgfile,option_parser_print | S:-
+option_parser.h[CC5T]: F:选项解析器C介面与资料型别列举 | R:code:src/option_parser.cc | A:option_parser_t,option_dtype | S:-
+statwrapper.cc[CO2T]: F:包装intersim的Stats类别给C介面使用 | R:code:src/statwrapper.h | A:StatCreate,StatAddSample | S:-
+statwrapper.h[CO2T]: F:statwrapper函式宣告 | R:code:src/statwrapper.cc | A:StatCreate | S:-
+stream_manager.cc[AW7L]: F:CUDA串流与事件管理：stream_operation(memcpy、kernel、event、wait)依序执行，管理并行串流与kernel完成 | R:code:src/stream_manager.h,code:src/gpgpu-sim/gpu-sim.h | A:stream_manager::operation,stream_manager::push,stream_operation::do_operation | S:-
+stream_manager.h[AW6M]: F:CUevent_st、stream_operation、CUstream_st、stream_manager宣告 | R:code:src/stream_manager.cc | A:stream_manager,CUstream_st,stream_operation | S:-
+tr1_hash_map.h[CG2T]: F:依编译器版本把tr1_hash_map定义成unordered_map或map | R:- | A:tr1_hash_map | S:-
+trace.cc[CO2T]: F:除错追踪开关与取样核心/分区设定 | R:code:src/trace.h | A:Trace::enabled | S:-
+trace.h[CO3T]: F:追踪串流列举与DPRINTF巨集 | R:code:src/trace.cc,code:src/trace_streams.tup | A:DPRINTF,trace_streams_type | S:-
+trace_streams.tup[CO2T]: F:追踪串流列表：warp排程、scoreboard、记忆体分区、互连等 | R:code:src/trace.h | A:- | S:-
+
+===/<repository>/src/cuda-sim/===
+CMakeLists.txt[OV3T]: F:CMake编出ptxsim静态库：cuda-sim各.cc加上PTX与ptxinfo的bison/flex解析器 | R:- | A:ptxsim | S:-
+Makefile[OV3S]: F:Makefile编出libgpgpu_ptx_sim.a：cuda-sim各物件加上ptx与ptxinfo的bison/flex解析器 | R:- | A:libgpgpu_ptx_sim.a | S:-
+cuda-math.h[KB4M]: F:在主机端模拟CUDA数学内建函式：各舍入模式的整数/浮点转换等 | R:- | A:float2int,__int2float_rn等 | S:-
+cuda-sim.cc[DB8L]: F:PTX功能模拟核心：指令延迟与分类设定、texture绑定、装置记忆体配置与复制、执行单一thread的PTX指令(ptx_exec_inst)并产生warp_inst记忆体资讯、纯功能模拟主回圈与收敛点计算 | R:code:src/cuda-sim/cuda-sim.h,code:src/abstract_hardware_model.h | A:ptx_thread_info::ptx_exec_inst,cuda_sim::gpgpu_cuda_ptx_sim_main_func,gpgpu_t::gpu_malloc,find_reconvergence_points | S:TEX_OP会assert同一warp各lane的记忆体空间一致(inst.space==last_space())，不一致直接中止模拟
+cuda-sim.h[DB7M]: F:cuda_sim类别与functionalCoreSim(纯功能模拟用核心)的宣告：模拟模式、全域/常数变数注册、收敛点资料 | R:code:src/cuda-sim/cuda-sim.cc | A:cuda_sim,functionalCoreSim,get_ptxinfo | S:-
+cuda_device_printf.cc[DO3S]: F:模拟装置端printf：解析格式字串与参数缓冲后在主机印出 | R:code:src/cuda-sim/cuda_device_printf.h | A:gpgpusim_cuda_vprintf | S:-
+cuda_device_printf.h[DO2T]: F:装置端vprintf模拟函式宣告 | R:code:src/cuda-sim/cuda_device_printf.cc | A:gpgpusim_cuda_vprintf | S:-
+cuda_device_runtime.cc[DW4M]: F:CUDA动态平行(CDP)模拟：配置参数缓冲、装置端启动子kernel、建立串流，并依延迟逐一发射 | R:code:src/cuda-sim/cuda_device_runtime.h | A:gpgpusim_cuda_launchDeviceV2,launch_all_device_kernels | S:-
+cuda_device_runtime.h[DW3T]: F:动态平行的启动设定、启动操作与cuda_device_runtime状态宣告 | R:code:src/cuda-sim/cuda_device_runtime.cc | A:cuda_device_runtime,device_launch_config_t | S:-
+half.h[LB3L]: F:第三方IEEE 754半精度浮点函式库(half_float，MIT授权) | R:- | A:half_float::half | S:-
+half.hpp[LB3L]: F:第三方IEEE 754半精度浮点函式库(half_float，MIT授权)的另一版本标头 | R:- | A:half_float::half | S:-
+instructions.cc[DB8L]: F:每个PTX指令的功能语意实作(约百个*_impl)：算术、比较、ld/st/atom/tex、分支、barrier、wmma等，含generic位址转成global/shared/local | R:code:src/cuda-sim/ptx_ir.h,code:src/cuda-sim/ptx_sim.h,code:src/cuda-sim/opcodes.def,code:src/cuda-sim/memory.h | A:ld_impl,st_impl,atom_impl,tex_impl,bra_impl,bar_impl | S:generic位址由每个thread依位址范围各自判断落在global或shared，同一warp可能混合不同空间
+memory.cc[DD5M]: F:以分页雜湊表实作的稀疏模拟记忆体：按区块读写、印出与watchpoint | R:code:src/cuda-sim/memory.h | A:memory_space_impl::read,memory_space_impl::write | S:-
+memory.h[DD5S]: F:模拟记忆体介面memory_space与区块储存mem_storage的宣告 | R:code:src/cuda-sim/memory.cc | A:memory_space,memory_space_impl,mem_storage | S:-
+opcodes.def[DB6S]: F:PTX opcode总表：每列定义opcode、对应*_impl函式、字串、是否有目的暂存器与分类 | R:code:src/cuda-sim/opcodes.h,code:src/cuda-sim/instructions.cc | A:OP_DEF,OP_W_DEF | S:-
+opcodes.h[DB4T]: F:由opcodes.def展开opcode_t列举，并定义特殊暂存器列举 | R:code:src/cuda-sim/opcodes.def | A:opcode_t,special_regs | S:-
+ptx-stats.cc[DO3M]: F:以PTX原始码行为单位累计统计(延迟、DRAM流量、shared bank冲突、未合并存取、在途记忆体指令、warp分歧)并输出档案 | R:code:src/cuda-sim/ptx-stats.h | A:ptx_stats | S:-
+ptx-stats.h[DO2T]: F:ptx_stats逐行统计介面宣告 | R:code:src/cuda-sim/ptx-stats.cc | A:ptx_stats | S:-
+ptx.l[DB5L]: F:flex词法：PTX关键字、指令、型别、修饰与常数的token化 | R:code:src/cuda-sim/ptx.y | A:- | S:-
+ptx.y[DB6L]: F:bison文法：解析PTX模组、函式、变数宣告与指令，回呼ptx_recognizer建立IR | R:code:src/cuda-sim/ptx.l,code:src/cuda-sim/ptx_parser.h | A:- | S:-
+ptx_ir.cc[DB7L]: F:PTX中介表示实作：符号表、型别、运算元、指令建构与预解码、基本区块与控制流图、后支配与收敛点分析、函式参数 | R:code:src/cuda-sim/ptx_ir.h | A:symbol_table,function_info,ptx_instruction | S:-
+ptx_ir.h[DB8L]: F:PTX IR类别宣告：type_info、symbol、symbol_table、operand_info、basic_block_t、ptx_instruction(继承warp_inst_t)、function_info、arg_buffer_t、textureInfo | R:code:src/cuda-sim/ptx_ir.cc,code:src/abstract_hardware_model.h | A:ptx_instruction,function_info,symbol_table,operand_info | S:-
+ptx_loader.cc[DB6L]: F:载入PTX字串或档案并解析成symbol_table，必要时转成PTXPlus，读取ptxas资讯以取得暂存器与shared用量 | R:code:src/cuda-sim/ptx_loader.h,code:src/cuda-sim/ptx_parser.h | A:gpgpu_ptx_sim_load_ptx_from_string,gpgpu_ptx_info_load_from_filename | S:-
+ptx_loader.h[DB3T]: F:ptxinfo_data类别宣告，处理ptxas资讯与PTXPlus转换 | R:code:src/cuda-sim/ptx_loader.cc | A:ptxinfo_data | S:-
+ptx_parser.cc[DB6L]: F:ptx_recognizer实作：文法动作回呼，建立函式、变数、指令、运算元与各种修饰到符号表 | R:code:src/cuda-sim/ptx_parser.h,code:src/cuda-sim/ptx_ir.h | A:ptx_recognizer | S:-
+ptx_parser.h[DB5S]: F:ptx_recognizer类别宣告，保存解析中的指令与指示状态 | R:code:src/cuda-sim/ptx_parser.cc | A:ptx_recognizer | S:-
+ptx_sim.cc[DB6L]: F:功能模拟执行状态：CTA与warp资讯、thread的内建暂存器、呼叫栈、PC推进与暂存器倾印 | R:code:src/cuda-sim/ptx_sim.h | A:ptx_thread_info,ptx_cta_info,ptx_warp_info | S:-
+ptx_sim.h[DB7L]: F:ptx_thread_info等宣告：每thread暂存器、最后一次存取的位址与记忆体空间、callback、呼叫栈 | R:code:src/cuda-sim/ptx_sim.cc,code:src/cuda-sim/ptx_ir.h | A:ptx_thread_info,last_space,last_eaddr | S:-
+ptxinfo.l[DB3S]: F:flex词法：切分ptxas -v输出 | R:code:src/cuda-sim/ptxinfo.y | A:- | S:-
+ptxinfo.y[DB4S]: F:bison文法：解析ptxas -v输出的函式名、暂存器数与gmem/smem/lmem/cmem用量 | R:code:src/cuda-sim/ptxinfo.l,code:src/cuda-sim/ptx_loader.cc | A:- | S:-
+
+===/<repository>/src/cuda-sim/decuda_pred_table/===
+decuda_pred_table.cc[KB2T]: F:依条件码与旗标查表判断SASS述词结果 | R:code:src/cuda-sim/decuda_pred_table/decuda_pred_table.h | A:pred_lookup | S:-
+decuda_pred_table.h[KB1T]: F:pred_lookup宣告 | R:code:src/cuda-sim/decuda_pred_table/decuda_pred_table.cc | A:pred_lookup | S:-
+
+===/<repository>/src/gpgpu-sim/===
+CMakeLists.txt[OV3T]: F:CMake编出gpgpusim静态库(时序模型各.cc)，无功耗模型时排除power_interface | R:- | A:gpgpusim | S:-
+Makefile[OV3S]: F:编译gpgpu-sim时序模型各.cc，依GPGPUSIM_POWER_MODEL加功耗旗标 | R:- | A:- | S:-
+addrdec.cc[KH6L]: F:线性位址转DRAM原始位址：依位址遮罩切出channel/bank/row/col，并以consecutive、bitwise、IPOLY、random等方式决定memory sub-partition | R:code:src/gpgpu-sim/addrdec.h | A:linear_to_raw_address_translation::addrdec_tlx,addrdec_setoption | S:-
+addrdec.h[KH4T]: F:addrdec_t与位址转换类别宣告 | R:code:src/gpgpu-sim/addrdec.cc | A:addrdec_t,linear_to_raw_address_translation | S:-
+delayqueue.h[CG5S]: F:fifo_pipeline模板：有长度上限的FIFO，被用作各单元之间的伫列 | R:- | A:fifo_pipeline | S:-
+dram.cc[DH6L]: F:DRAM时序模型：bank与bank group状态、列/行命令发射、请求伫列与回传伫列，FIFO或FR-FCFS排程 | R:code:src/gpgpu-sim/dram.h,code:src/gpgpu-sim/dram_sched.h | A:dram_t::cycle,dram_t::push,dram_t::return_queue_pop | S:-
+dram.h[DH5M]: F:dram_t、bank_t、dram_req_t宣告与DRAM时序参数 | R:code:src/gpgpu-sim/dram.cc | A:dram_t,bank_t,dram_req_t | S:-
+dram_sched.cc[KH5M]: F:FR-FCFS记忆体排程：优先选row命中的请求，否则最旧的 | R:code:src/gpgpu-sim/dram_sched.h,code:src/gpgpu-sim/dram.h | A:frfcfs_scheduler | S:-
+dram_sched.h[KH4T]: F:frfcfs_scheduler宣告 | R:code:src/gpgpu-sim/dram_sched.cc | A:frfcfs_scheduler | S:-
+gpu-cache.cc[DP9L]: F:cache模型实作：tag阵列probe/access/fill、MSHR表、line或sector cache、读写命中/未命中各策略、L1/L2/texture cache的access；另含研究插桩：RF原因、MSHR占用与寿命、跨SM请求(XSM)、延迟拆解与SM分组共用L1D(XSM4) | R:code:src/gpgpu-sim/gpu-cache.h,code:src/gpgpu-sim/mem_fetch.h,code:src/gpgpu-sim/shader.cc | A:tag_array::probe,mshr_table::add,baseline_cache::send_read_request,data_cache::process_tag_probe,data_cache::access,l1_cache::access | S:RESERVATION_FAIL时请求不会前进，ldst单元下个cycle重试，故RF次数等于L1D被挡的SM cycle数；列举名拼字为MSHR_ENRTY_FAIL；插桩只读不改模拟状态，结果在行程结束时由静态物件解构印出(RF_BREAKDOWN、MSHR_OCC、XSM*、LAT_SEG)
+gpu-cache.h[DP9L]: F:cache型别与类别：block状态、请求结果与RF原因列举、line/sector block、cache_config(解析cache与MSHR设定字串)、tag_array、mshr_table、cache_stats与各cache类别 | R:code:src/gpgpu-sim/gpu-cache.cc | A:cache_config,tag_array,mshr_table,data_cache,l1_cache,cache_reservation_fail_reason | S:cache_config::init遇到字串none只设m_disabled就返回，不改其他参数；disabled()只影响建构与统计印出，已建好的L1D仍照常运作
+gpu-misc.cc[CG2T]: F:小工具函式：取log2、处理bit等 | R:code:src/gpgpu-sim/gpu-misc.h | A:LOGB2 | S:-
+gpu-misc.h[CG2T]: F:gpu-misc工具函式与巨集宣告 | R:code:src/gpgpu-sim/gpu-misc.cc | A:- | S:-
+gpu-sim.cc[AW9L]: F:GPU顶层时序模拟：注册所有设定选项(cache、记忆体、SM、时脉)、kernel选择与CTA发派、多时脉域推进cycle、per-kernel cache设定切换、deadlock检查与统计输出 | R:code:src/gpgpu-sim/gpu-sim.h,code:src/gpgpu-sim/shader.h,code:src/gpgpu-sim/l2cache.h,code:src/gpgpu-sim/icnt_wrapper.h | A:gpgpu_sim::cycle,gpgpu_sim::launch,gpgpu_sim::change_cache_config,gpgpu_sim::print_stats,gpgpu_sim_config::reg_options | S:kernel若有cudaFuncSetCacheConfig，启动时以dl1PrefL1/dl1PrefShared重设L1D并换shmem大小(PrefL1/PrefShared预设16384)，dl1Pref*预设none会让L1D标成停用；设定改变时先flush L1
+gpu-sim.h[AW8L]: F:顶层设定与模拟器宣告：power_config、memory_config(DRAM/L2/位址映射)、gpgpu_sim_config、occupancy_stats、gpgpu_sim及exec/sst子类 | R:code:src/gpgpu-sim/gpu-sim.cc | A:gpgpu_sim,gpgpu_sim_config,memory_config | S:-
+hashing.cc[KP4S]: F:位址雜湊：IPOLY、bitwise XOR、PAE，用于cache set与记忆体分区索引 | R:code:src/gpgpu-sim/hashing.h | A:ipoly_hash_function,bitwise_hash_function,PAE_hash_function | S:-
+hashing.h[KP3T]: F:雜湊函式宣告 | R:code:src/gpgpu-sim/hashing.cc | A:ipoly_hash_function | S:-
+histogram.cc[CO3S]: F:分箱、2的幂与线性直方图实作 | R:code:src/gpgpu-sim/histogram.h | A:binned_histogram | S:-
+histogram.h[CO2T]: F:直方图类别宣告 | R:code:src/gpgpu-sim/histogram.cc | A:binned_histogram,pow2_histogram,linear_histogram | S:-
+icnt_wrapper.cc[IN5S]: F:互连网路包装层：依设定选intersim2或本地xbar，统一提供push/pop/has_buffer/transfer等函式指标 | R:code:src/gpgpu-sim/icnt_wrapper.h,code:src/gpgpu-sim/local_interconnect.h | A:icnt_push,icnt_pop,icnt_has_buffer,icnt_transfer | S:-
+icnt_wrapper.h[IN4T]: F:互连网路函式指标与初始化宣告 | R:code:src/gpgpu-sim/icnt_wrapper.cc | A:icnt_push,icnt_pop | S:-
+l2cache.cc[DP8L]: F:记忆体分区：memory_partition_unit管理DRAM与仲裁，memory_sub_partition处理ICNT到L2、L2存取、L2到DRAM与回传伫列、ROP延迟，sector请求拆分；含XSM3插桩记录L2结果 | R:code:src/gpgpu-sim/l2cache.h,code:src/gpgpu-sim/gpu-cache.h,code:src/gpgpu-sim/dram.h | A:memory_sub_partition::cache_cycle,memory_partition_unit::dram_cycle,memory_sub_partition::push | S:-
+l2cache.h[DP7M]: F:memory_partition_unit、memory_sub_partition、L2interface宣告 | R:code:src/gpgpu-sim/l2cache.cc | A:memory_partition_unit,memory_sub_partition | S:-
+l2cache_trace.h[DO2T]: F:L2与记忆体分区的除错追踪巨集 | R:- | A:MEMPART_DPRINTF | S:-
+local_interconnect.cc[IN5L]: F:简易crossbar互连模型：每个路由器的输入伫列与仲裁、封包转送 | R:code:src/gpgpu-sim/local_interconnect.h | A:LocalInterconnect,xbar_router | S:-
+local_interconnect.h[IN4S]: F:本地xbar互连设定与类别宣告 | R:code:src/gpgpu-sim/local_interconnect.cc | A:inct_config,xbar_router,LocalInterconnect | S:-
+mem_fetch.cc[DD5S]: F:mem_fetch实作：建立记忆体请求、设定状态与时间戳、印出；XSM3记录各状态第一次进入的cycle | R:code:src/gpgpu-sim/mem_fetch.h | A:mem_fetch::set_status | S:-
+mem_fetch.h[DD7S]: F:mem_fetch记忆体请求物件：存取资讯、类型、来源SM/warp、目的分区、状态与各阶段时间戳(含XSM3延迟拆解栏位) | R:code:src/gpgpu-sim/mem_fetch.cc,code:src/gpgpu-sim/mem_fetch_status.tup | A:mem_fetch | S:-
+mem_fetch_status.tup[DD3T]: F:mem_fetch状态列表(在L1 miss伫列、ICNT、ROP、L2、DRAM、回程等) | R:code:src/gpgpu-sim/mem_fetch.h | A:mem_fetch_status | S:-
+mem_latency_stat.cc[DO4L]: F:记忆体延迟与DRAM统计：平均/最大延迟、各bank存取、row locality、印出 | R:code:src/gpgpu-sim/mem_latency_stat.h | A:memory_stats_t | S:-
+mem_latency_stat.h[DO3S]: F:memory_stats_t宣告 | R:code:src/gpgpu-sim/mem_latency_stat.cc | A:memory_stats_t | S:-
+power_interface.cc[IO3L]: F:把模拟统计转成AccelWattch功耗模型的输入并计算功耗 | R:code:src/gpgpu-sim/power_interface.h,code:src/gpgpu-sim/power_stat.h | A:init_mcpat,mcpat_cycle | S:-
+power_interface.h[IO2T]: F:功耗模型介面函式宣告 | R:code:src/gpgpu-sim/power_interface.cc | A:init_mcpat,mcpat_cycle | S:-
+power_stat.cc[DO3L]: F:收集功耗相关的事件计数(指令、cache、记忆体、单元使用率) | R:code:src/gpgpu-sim/power_stat.h | A:power_stat_t | S:-
+power_stat.h[DO3L]: F:功耗统计结构宣告与各类事件计数存取函式 | R:code:src/gpgpu-sim/power_stat.cc | A:power_stat_t,power_core_stat_t,power_mem_stat_t | S:-
+scoreboard.cc[DB5S]: F:暂存器scoreboard：记录warp待写回暂存器，检查RAW/WAW冲突 | R:code:src/gpgpu-sim/scoreboard.h | A:Scoreboard::checkCollision,Scoreboard::reserveRegisters | S:-
+scoreboard.h[DB4T]: F:Scoreboard宣告 | R:code:src/gpgpu-sim/scoreboard.cc | A:Scoreboard | S:-
+shader.cc[DB9L]: F:SM时序模型：warp取指/解码/发射、各warp排程器、operand collector、执行单元、ldst_unit(shared/const/tex/global存取与L1D)、写回、CTA发派与SM统计输出；含XSM3插桩(SM占用、RF当下是否仍有发射) | R:code:src/gpgpu-sim/shader.h,code:src/gpgpu-sim/gpu-cache.h,code:src/gpgpu-sim/scoreboard.h,code:src/abstract_hardware_model.h | A:shader_core_ctx::cycle,shader_core_ctx::issue,ldst_unit::memory_cycle,ldst_unit::process_memory_access_queue,gpgpu_sim::shader_print_cache_stats | S:L1D只在建构时检查disabled()；结束时若L1D被标成停用，L1D_cache总计整段不印；resource_stall等gpu_stall_shd_mem统计在此累计；XSM3插桩读g_xrf_flag后每cycle清除
+shader.h[DB9L]: F:SM相关类别宣告：shd_warp_t、各scheduler、opndcoll_rfu_t、执行单元、ldst_unit、shader_core_config(暂存器、shared、warp与CTA上限)、shader_core_stats、shader_core_ctx、simt_core_cluster | R:code:src/gpgpu-sim/shader.cc | A:shader_core_ctx,ldst_unit,shader_core_config,shader_core_stats,simt_core_cluster,scheduler_unit | S:-
+shader_trace.h[DO2T]: F:SM与warp排程器的除错追踪巨集 | R:code:src/trace.h | A:SHADER_DPRINTF | S:-
+stack.cc[CG2T]: F:简单的位址堆叠实作 | R:code:src/gpgpu-sim/stack.h | A:push_stack,pop_stack | S:-
+stack.h[CG2T]: F:Stack结构与操作宣告 | R:code:src/gpgpu-sim/stack.cc | A:Stack | S:-
+stat-tool.cc[DO4L]: F:统计工具：快照触发、thread指令跨度、控制流区域性、warp占用记录、线性直方图记录器 | R:code:src/gpgpu-sim/stat-tool.h | A:insn_warp_occ_logger,linear_histogram_logger | S:-
+stat-tool.h[DO3M]: F:统计工具类别宣告 | R:code:src/gpgpu-sim/stat-tool.cc | A:snap_shot_trigger,thread_insn_span,linear_histogram_logger | S:-
+stats.h[DO3T]: F:记忆体阶段存取类型与stall原因列举(含cache资源不足、bank冲突) | R:- | A:mem_stage_access_type,mem_stage_stall_type | S:-
+traffic_breakdown.cc[DO2T]: F:依mem_fetch种类统计互连流量与封包大小 | R:code:src/gpgpu-sim/traffic_breakdown.h | A:traffic_breakdown | S:-
+traffic_breakdown.h[DO2T]: F:traffic_breakdown宣告 | R:code:src/gpgpu-sim/traffic_breakdown.cc | A:traffic_breakdown | S:-
+visualizer.cc[DO3M]: F:输出AerialVision用的时间序列视觉化记录 | R:code:src/gpgpu-sim/visualizer.h | A:time_vector_update,time_vector_print | S:-
+visualizer.h[DO2T]: F:视觉化记录函式宣告 | R:code:src/gpgpu-sim/visualizer.cc | A:time_vector_update | S:-

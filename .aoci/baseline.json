@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-24T14:55:57Z",
-  "updated_at": "2026-11-24T15:02:35Z",
+  "updated_at": "2026-12-01T06:06:21Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -95,9 +95,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6e1c6afa5e2c49d3819a098f5c17746c3d4ba9a35742a06a95be41915acfa033",
-      "size": 28165,
-      "normalized_sha256": "6e1c6afa5e2c49d3819a098f5c17746c3d4ba9a35742a06a95be41915acfa033"
+      "sha256": "37040df34105846be3d27f3f34a1385e5a06244dff1cde15b52e3bf05f1b0ecb",
+      "size": 29798,
+      "normalized_sha256": "37040df34105846be3d27f3f34a1385e5a06244dff1cde15b52e3bf05f1b0ecb"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -917,9 +917,9 @@
     },
     "src/gpgpu-sim/CMakeLists.txt": {
       "role": "index",
-      "sha256": "25dc1e6e3e6168ddd9280277d62de560ab0981039463845eb1969cb9b15d31e4",
-      "size": 927,
-      "normalized_sha256": "25dc1e6e3e6168ddd9280277d62de560ab0981039463845eb1969cb9b15d31e4"
+      "sha256": "bf33389bb40b66231872206ec3865c165f543e9f89ff3b8010d7536e58f70a76",
+      "size": 943,
+      "normalized_sha256": "bf33389bb40b66231872206ec3865c165f543e9f89ff3b8010d7536e58f70a76"
     },
     "src/gpgpu-sim/Makefile": {
       "role": "index",
@@ -971,9 +971,9 @@
     },
     "src/gpgpu-sim/gpu-cache.cc": {
       "role": "index",
-      "sha256": "ad698c1a664deb57a2dbeb014fe50a2e11fe1931c8acac1e86d7732cf7d19f8a",
-      "size": 111005,
-      "normalized_sha256": "ad698c1a664deb57a2dbeb014fe50a2e11fe1931c8acac1e86d7732cf7d19f8a"
+      "sha256": "c751c7391e6460b48421f34055c19562bbce733207e848fbfaecd9fccff4370d",
+      "size": 111918,
+      "normalized_sha256": "c751c7391e6460b48421f34055c19562bbce733207e848fbfaecd9fccff4370d"
     },
     "src/gpgpu-sim/gpu-cache.h": {
       "role": "index",
@@ -995,9 +995,9 @@
     },
     "src/gpgpu-sim/gpu-sim.cc": {
       "role": "index",
-      "sha256": "1b37a8272e3057cc5c57c5f2ed00a53f97bb4775ddbf5369690dc9ea73980ff6",
-      "size": 101184,
-      "normalized_sha256": "1b37a8272e3057cc5c57c5f2ed00a53f97bb4775ddbf5369690dc9ea73980ff6"
+      "sha256": "8d5f4a9313cb477fd0ba6e15d892172f018cfedbc4b3c239937eb5a546fbd833",
+      "size": 101714,
+      "normalized_sha256": "8d5f4a9313cb477fd0ba6e15d892172f018cfedbc4b3c239937eb5a546fbd833"
     },
     "src/gpgpu-sim/gpu-sim.h": {
       "role": "index",
@@ -1073,15 +1073,15 @@
     },
     "src/gpgpu-sim/mem_fetch.cc": {
       "role": "index",
-      "sha256": "4e19cddf2d5ab7dbf4a2aa13e73f036090f1dd68836a35562d6ccb7df2cff2b9",
-      "size": 5485,
-      "normalized_sha256": "4e19cddf2d5ab7dbf4a2aa13e73f036090f1dd68836a35562d6ccb7df2cff2b9"
+      "sha256": "7f38732bdc0680b7cff73680c11d996d9aeb861001f5c1cd9c2ee3aea59f8422",
+      "size": 5934,
+      "normalized_sha256": "7f38732bdc0680b7cff73680c11d996d9aeb861001f5c1cd9c2ee3aea59f8422"
     },
     "src/gpgpu-sim/mem_fetch.h": {
       "role": "index",
-      "sha256": "429cd6c3eb9f36aaa0a35b42438dbdedeb9eee8f95a29eab6c27382bdffcbe5e",
-      "size": 7566,
-      "normalized_sha256": "429cd6c3eb9f36aaa0a35b42438dbdedeb9eee8f95a29eab6c27382bdffcbe5e"
+      "sha256": "06695bf3188747966bbe82dcd98a1e9e495261c2d9ea29d8b4c09611d65c25aa",
+      "size": 7910,
+      "normalized_sha256": "06695bf3188747966bbe82dcd98a1e9e495261c2d9ea29d8b4c09611d65c25aa"
     },
     "src/gpgpu-sim/mem_fetch_status.tup": {
       "role": "index",
@@ -1100,6 +1100,18 @@
       "sha256": "2e17782b23d24b404e807f7f3dd652ed487007e371eb9da290e4fd8271286480",
       "size": 5318,
       "normalized_sha256": "2e17782b23d24b404e807f7f3dd652ed487007e371eb9da290e4fd8271286480"
+    },
+    "src/gpgpu-sim/p1_stats.cc": {
+      "role": "index",
+      "sha256": "5d2dd1176e95157e165f23a1f121b52d53ef525ac80df7a70d15a5f230623e27",
+      "size": 22336,
+      "normalized_sha256": "5d2dd1176e95157e165f23a1f121b52d53ef525ac80df7a70d15a5f230623e27"
+    },
+    "src/gpgpu-sim/p1_stats.h": {
+      "role": "index",
+      "sha256": "0be8b03d30eca5d8feff6d778d3273ba6d473478fead28f26b0704b0a4978030",
+      "size": 2962,
+      "normalized_sha256": "0be8b03d30eca5d8feff6d778d3273ba6d473478fead28f26b0704b0a4978030"
     },
     "src/gpgpu-sim/power_interface.cc": {
       "role": "index",
@@ -1139,9 +1151,9 @@
     },
     "src/gpgpu-sim/shader.cc": {
       "role": "index",
-      "sha256": "a21eaf7795f2f8520b9d3f5c7793d1922b1825869549619180c927ed84f2970c",
-      "size": 192947,
-      "normalized_sha256": "a21eaf7795f2f8520b9d3f5c7793d1922b1825869549619180c927ed84f2970c"
+      "sha256": "50e525017bf9376ba60d1466c191ce7e7069f9b71486d306407fd7316466076c",
+      "size": 193226,
+      "normalized_sha256": "50e525017bf9376ba60d1466c191ce7e7069f9b71486d306407fd7316466076c"
     },
     "src/gpgpu-sim/shader.h": {
       "role": "index",

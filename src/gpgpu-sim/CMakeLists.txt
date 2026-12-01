@@ -6,6 +6,7 @@ list(APPEND gpgpusim_SRC addrdec.cc
     gpu-misc.cc
     gpu-sim.cc
     hashing.cc
+    p1_stats.cc
     histogram.cc
     icnt_wrapper.cc
     l2cache.cc

@@ -34,6 +34,7 @@
 #include <assert.h>
 #include "gpu-sim.h"
 #include "hashing.h"
+#include "p1_stats.h"
 #include "stat-tool.h"
 
 // ===== RF breakdown counters (instrumentation) =====
@@ -435,6 +436,9 @@ static inline void lat_note(const std::string &name, unsigned long long blk, mem
   seg[3] = D ? R - D : 0;         // DRAM（含 DRAM 排隊）
   seg[4] = D ? H - R : 0;         // DRAM 回來後到 L2 送出回應
   seg[5] = T - H;                 // 回程：L2 到 SM
+  // 計畫 2 Phase I（P0-b）：再把去程拆成網路與 ROP、回程拆成 L2 輸出等待／網路／SM 端佇列
+  p1_lat(k, A, Q, crit->m_xt[IN_PARTITION_ROP_DELAY], I, D, R, H,
+         crit->m_xt[IN_ICNT_TO_SHADER], crit->m_xt[IN_CLUSTER_TO_SHADER_QUEUE], T);
   g_xsm.lat_n[k]++; g_xsm.lat_l2rf[k] += crit->m_l2rf;
   for (int j = 0; j < 6; j++) g_xsm.lat_sum[k][j] += seg[j];
   std::unordered_map<unsigned long long, xsm_line_t>::iterator li = g_xsm.lines.find(blk);
@@ -881,6 +885,7 @@ void tag_array::flush() {
 
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     if (m_lines[i]->is_modified_line()) {
+      p1_invalidate_line(this, i);  // 計畫 2 Phase I
       for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++) {
         m_lines[i]->set_status(INVALID, mem_access_sector_mask_t().set(j));
       }
@@ -892,6 +897,7 @@ void tag_array::flush() {
 
 void tag_array::invalidate() {
   if (!is_used) return;
+  p1_invalidate_all(this);  // 計畫 2 Phase I
 
   for (unsigned i = 0; i < m_config.get_num_lines(); i++)
     for (unsigned j = 0; j < SECTOR_CHUNCK_SIZE; j++)
@@ -1681,9 +1687,13 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   assert(e->second.m_valid);
   mf->set_data_size(e->second.m_data_size);
   mf->set_addr(e->second.m_addr);
-  if (m_config.m_alloc_policy == ON_MISS)
+  if (m_config.m_alloc_policy == ON_MISS) {
     m_tag_array->fill(e->second.m_cache_index, time, mf);
-  else if (m_config.m_alloc_policy == ON_FILL) {
+    // 計畫 2 Phase I：MSHR 位址在 sector cache 是 sector 位址，換回 line 位址
+    p1_fill(m_name, m_tag_array, e->second.m_cache_index,
+            m_config.block_addr(e->second.m_block_addr), time,
+            m_config.get_atom_sz());
+  } else if (m_config.m_alloc_policy == ON_FILL) {
     m_tag_array->fill(e->second.m_block_addr, time, mf, mf->is_write());
   } else
     abort();
@@ -2420,8 +2430,12 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
   unsigned cache_index = (unsigned)-1;
   enum cache_request_status probe_status =
       m_tag_array->probe(block_addr, cache_index, mf, mf->is_write(), true);
+  p1_snap_t p1s;  // 計畫 2 Phase I：存取前這條 line 的狀態
+  p1_access_before(m_name, m_tag_array, cache_index, p1s);
   enum cache_request_status access_status =
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
+  p1_access_after(m_name, m_tag_array, cache_index, p1s, mf, wr, probe_status,
+                  access_status, block_addr, time);
   x4_note_read(m_name, wr, probe_status, access_status);  // XSM4
   m_stats.inc_stats(mf->get_access_type(),
                     m_stats.select_stats_status(probe_status, access_status),

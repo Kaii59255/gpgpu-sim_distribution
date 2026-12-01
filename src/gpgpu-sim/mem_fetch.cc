@@ -30,6 +30,7 @@
 #include <cstring>
 #include "gpu-sim.h"
 #include "mem_latency_stat.h"
+#include "p1_stats.h"
 #include "shader.h"
 #include "visualizer.h"
 
@@ -79,6 +80,18 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
   if (m_original_mf) {
     m_raw_addr.chip = m_original_mf->get_tlx_addr().chip;
     m_raw_addr.sub_partition = m_original_mf->get_tlx_addr().sub_partition;
+  }
+  // 計畫 2 Phase I：拆開的 sector 請求沿用原請求的身分；warp 發出的請求查目前這個 warp slot 的身分
+  if (m_original_mf) {
+    m_p1_ok = m_original_mf->m_p1_ok;
+    m_p1_dwid = m_original_mf->m_p1_dwid;
+    m_p1_cta = m_original_mf->m_p1_cta;
+  } else if (inst) {
+    p1_lookup_warp(sid, wid, m_p1_dwid, m_p1_cta, m_p1_ok);
+  } else {
+    m_p1_ok = false;
+    m_p1_dwid = 0;
+    m_p1_cta = 0;
   }
 }
 

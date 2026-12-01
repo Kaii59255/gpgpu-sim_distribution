@@ -134,6 +134,10 @@ class mem_fetch {
   unsigned long long m_xt[NUM_MEM_REQ_STAT];  // 第一次進入各狀態的 cycle（0 = 沒進過）
   unsigned char m_l2res;  // L2 第一次接受此請求時的結果（cache_request_status；0xff = 未記錄）
   unsigned m_l2rf;        // 在 L2 被 reservation fail 擋下的次數
+  // ===== 計畫 2 Phase I：發出這個請求的 warp 身分（p1_stats.h；只記錄、不影響模擬）=====
+  unsigned m_p1_dwid;          // 動態 warp ID（每個 SM 各自編號）
+  unsigned long long m_p1_cta;  // CTA 序號（全域唯一）
+  bool m_p1_ok;                // false = 沒有 warp（寫回等），歸 unattributed
 
  private:
   // request source information

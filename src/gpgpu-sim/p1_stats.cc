@@ -1,0 +1,631 @@
+// 計畫 2 Phase I 量測（instrumentation，只記錄、不影響模擬）。規格見 p1_stats.h 與研究倉庫 plan2/PROGRESS.md 第 9 節。
+// 所有計數都是「這個 kernel 期間」發生的事件；line instance 的彙總算在它結束的那個 kernel。
+#include "p1_stats.h"
+
+#include <bitset>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include "gpu-cache.h"
+#include "mem_fetch.h"
+
+typedef unsigned long long u64;
+
+namespace {
+
+// ===================== warp／CTA 身分 =====================
+const unsigned P1_MAX_SID = 256, P1_MAX_WID = 256;
+struct p1wslot_t {
+  unsigned dyn;
+  u64 cta;
+  bool ok;
+};
+p1wslot_t g_wslot[P1_MAX_SID][P1_MAX_WID];  // 靜態配置，初值全為 0（ok=false）
+u64 g_cta_serial = 0;
+
+struct p1who_t {
+  unsigned sm, dyn;
+  u64 cta;
+  bool ok;
+};
+inline u64 wkey(const p1who_t &w) { return ((u64)w.sm << 32) | w.dyn; }
+p1who_t who_of(mem_fetch *mf) {
+  p1who_t w;
+  w.ok = false;
+  w.sm = w.dyn = 0;
+  w.cta = 0;
+  if (mf && mf->m_p1_ok) {
+    w.ok = true;
+    w.sm = mf->get_sid();
+    w.dyn = mf->m_p1_dwid;
+    w.cta = mf->m_p1_cta;
+  }
+  return w;
+}
+
+// ===================== line instance =====================
+const unsigned SET_CAP = 32;  // 每條 instance 最多記幾個不同的 warp／CTA
+struct p1sset_t {
+  std::vector<u64> v;
+  u64 over;  // 已滿又遇到新成員的次數
+  void clear() {
+    v.clear();
+    over = 0;
+  }
+  bool has(u64 k) const {
+    for (size_t i = 0; i < v.size(); i++)
+      if (v[i] == k) return true;
+    return false;
+  }
+  void add(u64 k) {
+    if (has(k)) return;
+    if (v.size() < SET_CAP)
+      v.push_back(k);
+    else
+      over++;
+  }
+};
+
+// hit 分類：0 self、1 merged-waiter、2 同 CTA 其他 warp、3 同 SM 其他 CTA、4 其他 SM、5 unattributed
+enum { H_SELF = 0, H_WAITER, H_SAME_CTA, H_DIFF_CTA, H_DIFF_SM, H_UNATTR, N_HCAT };
+// replacement 分類：0 self、1 同 CTA、2 同 SM 其他 CTA、3 其他 SM、4 unattributed
+enum { R_SELF = 0, R_SAME_CTA, R_DIFF_CTA, R_DIFF_SM, R_UNATTR, N_RCAT };
+// 結束原因
+enum { E_REPL = 0, E_INVAL, E_WEVICT, E_ATEND, E_OTHER, N_END };
+
+struct p1inst_t {
+  bool live, filled, write_alloc, orphan;
+  u64 blk, t_alloc, t_fill;
+  p1who_t owner;
+  unsigned merges;  // fill 前被接受的讀取數（含第一次）
+  p1sset_t waiters, uw, uc;  // 等待的 warp、post-fill hit 的 warp／CTA
+  u64 hits, whits, hc[N_HCAT];
+  mem_access_byte_mask_t bytes;  // 存活期間被存取過的 byte
+  unsigned chunk[8];       // 每個 16B 區塊被存取的次數
+  u64 byteacc, returned;
+  p1inst_t() { reset(); }
+  void reset() {
+    live = filled = write_alloc = orphan = false;
+    blk = t_alloc = t_fill = 0;
+    owner.ok = false;
+    owner.sm = owner.dyn = 0;
+    owner.cta = 0;
+    merges = 0;
+    waiters.clear();
+    uw.clear();
+    uc.clear();
+    hits = whits = 0;
+    memset(hc, 0, sizeof(hc));
+    bytes.reset();
+    memset(chunk, 0, sizeof(chunk));
+    byteacc = returned = 0;
+  }
+};
+
+struct p1cache_t {
+  int lvl;      // 0 = L1D、1 = L2
+  unsigned id;  // L1D：SM 編號；L2：1000 + bank 編號
+  std::vector<p1inst_t> lines;
+};
+std::unordered_map<tag_array *, p1cache_t *> g_reg;
+tag_array *g_last_ta = NULL;
+p1cache_t *g_last_c = NULL;
+u64 g_now = 0;  // 看過的最新時間（invalidate 沒有傳時間時使用）
+
+// ===================== 彙總（每個 kernel 結束後清除）=====================
+const int NMB = 34;  // 合併數 bucket：0 = 不明（orphan）、1..32、33 = 33 以上
+struct p1mb_t {
+  u64 n, life, hits, zero, uw, hc[N_HCAT], bytes, resid, hh[9], lh[6];
+};
+struct p1wstat_t {
+  u64 ins, hits, own_repl, repl_by_others, caused;
+};
+struct p1lvl_t {
+  u64 alloc, alloc_wr, n_end, end[N_END], filled_end, unfilled_end, dead_repl,
+      zero_reuse;
+  u64 hits, whits, hc[N_HCAT], rc[N_RCAT], refill[4], secmiss;
+  u64 sec[5], ch[9], pat[16], bytes, returned, byteacc, conc_n;
+  double conc;
+  u64 sum_uw, sum_uc;
+  u64 hit_no_inst, orphan_fill, stale_fill, repl_no_inst, set_over;
+  p1mb_t mb[NMB];
+  std::unordered_map<u64, p1wstat_t> warps;
+  void clear() {
+    std::unordered_map<u64, p1wstat_t> empty;
+    warps.swap(empty);
+    alloc = alloc_wr = n_end = filled_end = unfilled_end = dead_repl =
+        zero_reuse = 0;
+    memset(end, 0, sizeof(end));
+    hits = whits = secmiss = 0;
+    memset(hc, 0, sizeof(hc));
+    memset(rc, 0, sizeof(rc));
+    memset(refill, 0, sizeof(refill));
+    memset(sec, 0, sizeof(sec));
+    memset(ch, 0, sizeof(ch));
+    memset(pat, 0, sizeof(pat));
+    bytes = returned = byteacc = conc_n = 0;
+    conc = 0;
+    sum_uw = sum_uc = 0;
+    hit_no_inst = orphan_fill = stale_fill = repl_no_inst = set_over = 0;
+    memset(mb, 0, sizeof(mb));
+  }
+  p1lvl_t() { clear(); }
+};
+p1lvl_t g_lvl[2];
+// 被 replacement 換出的 block → 換出時間（跨 kernel 保留，用來算換出到再次配置的距離）
+std::unordered_map<u64, u64> g_evict_t[2];
+inline u64 ekey(const p1cache_t &c, u64 blk) {
+  return ((u64)c.id << 48) | ((blk >> 5) & ((1ULL << 48) - 1));
+}
+
+// P0-b：延遲拆解（9 段）與封包
+enum { S_L1Q = 0, S_UPNET, S_ROP, S_L2, S_DRAM, S_L2FILL, S_L2OUT, S_DOWNNET, S_CLUSTER, N_SEG };
+struct p1net_t {
+  u64 n[3], seg[3][N_SEG], bad;
+  void clear() { memset(this, 0, sizeof(*this)); }
+};
+p1net_t g_net;
+struct p1pkt_t {
+  u64 n[2][4][2], bytes[2][4][2], flits[2][4][2], other;  // [方向][mf_type][是否指令讀取]
+  void clear() { memset(this, 0, sizeof(*this)); }
+};
+p1pkt_t g_pkt;
+
+// ===================== 工具 =====================
+inline int hbucket(u64 h) {
+  return h == 0 ? 0 : h == 1 ? 1 : h == 2 ? 2 : h <= 4 ? 3 : h <= 8 ? 4 : h <= 16 ? 5 : h <= 32 ? 6 : h <= 64 ? 7 : 8;
+}
+inline int lbucket(u64 l) {
+  return l < 100 ? 0 : l < 200 ? 1 : l < 400 ? 2 : l < 800 ? 3 : l < 1600 ? 4 : 5;
+}
+int hit_cls(const p1inst_t &in, const p1who_t &w) {
+  if (!w.ok || !in.owner.ok) return H_UNATTR;
+  if (w.sm == in.owner.sm && w.dyn == in.owner.dyn) return H_SELF;
+  if (in.waiters.has(wkey(w))) return H_WAITER;
+  if (w.cta == in.owner.cta) return H_SAME_CTA;
+  if (w.sm == in.owner.sm) return H_DIFF_CTA;
+  return H_DIFF_SM;
+}
+int repl_cls(const p1inst_t &in, const p1who_t &w) {
+  if (!w.ok || !in.owner.ok) return R_UNATTR;
+  if (w.sm == in.owner.sm && w.dyn == in.owner.dyn) return R_SELF;
+  if (w.cta == in.owner.cta) return R_SAME_CTA;
+  if (w.sm == in.owner.sm) return R_DIFF_CTA;
+  return R_DIFF_SM;
+}
+void add_bytes(p1inst_t &in, mem_fetch *mf) {
+  const mem_access_byte_mask_t m = mf->get_access_byte_mask();  // 128 位元，第 i 位 = 這條 line 的第 i 個 byte
+  in.bytes |= m;
+  in.byteacc += m.count();
+  static const mem_access_byte_mask_t low16(0xFFFFULL);
+  for (int k = 0; k < 8; k++)
+    if (((m >> (k * 16)) & low16).any()) in.chunk[k]++;
+}
+unsigned trailing_num(const std::string &n) {
+  unsigned v = 0, mul = 1;
+  for (int i = (int)n.size() - 1; i >= 0 && n[i] >= '0' && n[i] <= '9'; --i) {
+    v += (n[i] - '0') * mul;
+    mul *= 10;
+  }
+  return v;
+}
+p1cache_t *find_cache(tag_array *ta) {
+  if (ta == g_last_ta) return g_last_c;
+  std::unordered_map<tag_array *, p1cache_t *>::iterator it = g_reg.find(ta);
+  if (it == g_reg.end()) return NULL;
+  g_last_ta = ta;
+  g_last_c = it->second;
+  return it->second;
+}
+p1cache_t *get_cache(const std::string &name, tag_array *ta) {
+  p1cache_t *c = find_cache(ta);
+  if (c) return c;
+  int lvl;
+  if (name.compare(0, 3, "L1D") == 0)
+    lvl = 0;
+  else if (name.compare(0, 2, "L2") == 0)
+    lvl = 1;
+  else
+    return NULL;
+  c = new p1cache_t;
+  c->lvl = lvl;
+  c->id = (lvl == 0 ? 0 : 1000) + trailing_num(name);
+  g_reg[ta] = c;
+  g_last_ta = ta;
+  g_last_c = c;
+  return c;
+}
+p1inst_t &line_of(p1cache_t &c, unsigned idx) {
+  if (idx >= c.lines.size()) c.lines.resize(idx + 1);
+  return c.lines[idx];
+}
+
+void end_inst(p1cache_t &c, p1inst_t &in, int reason, const p1who_t *ev, u64 now) {
+  if (!in.live) return;
+  p1lvl_t &L = g_lvl[c.lvl];
+  L.n_end++;
+  L.end[reason]++;
+  L.set_over += in.waiters.over + in.uw.over + in.uc.over;
+  if (!in.filled) {
+    L.unfilled_end++;
+  } else {
+    L.filled_end++;
+    if (in.hits == 0) L.zero_reuse++;
+    unsigned nb = (unsigned)in.bytes.count();
+    L.bytes += nb;
+    L.returned += in.returned;
+    L.byteacc += in.byteacc;
+    unsigned ns = 0, nc = 0, pat = 0, tot = 0, mx = 0;
+    for (int s = 0; s < 4; s++) {
+      bool used = false;
+      for (int b = s * 32; b < s * 32 + 32 && !used; b++) used = in.bytes.test(b);
+      if (used) {
+        ns++;
+        pat |= 1u << s;
+      }
+    }
+    for (int k = 0; k < 8; k++) {
+      bool used = false;
+      for (int b = k * 16; b < k * 16 + 16 && !used; b++) used = in.bytes.test(b);
+      if (used) nc++;
+      tot += in.chunk[k];
+      if (in.chunk[k] > mx) mx = in.chunk[k];
+    }
+    L.sec[ns]++;
+    L.ch[nc]++;
+    L.pat[pat]++;
+    if (tot) {
+      L.conc += (double)mx / tot;
+      L.conc_n++;
+    }
+    L.sum_uw += in.uw.v.size();
+    L.sum_uc += in.uc.v.size();
+    if (c.lvl == 0) {
+      int b = in.orphan ? 0 : (in.merges >= 33 ? 33 : (int)in.merges);
+      p1mb_t &m = L.mb[b];
+      u64 life = in.t_fill >= in.t_alloc ? in.t_fill - in.t_alloc : 0;
+      m.n++;
+      m.life += life;
+      m.hits += in.hits;
+      if (in.hits == 0) m.zero++;
+      m.uw += in.uw.v.size();
+      for (int j = 0; j < N_HCAT; j++) m.hc[j] += in.hc[j];
+      m.bytes += nb;
+      m.resid += now >= in.t_fill ? now - in.t_fill : 0;
+      m.hh[hbucket(in.hits)]++;
+      m.lh[lbucket(life)]++;
+    }
+  }
+  if (reason == E_REPL) {
+    if (in.filled && in.hits == 0) L.dead_repl++;
+    p1who_t w;
+    w.ok = false;
+    w.sm = w.dyn = 0;
+    w.cta = 0;
+    if (ev) w = *ev;
+    int k = repl_cls(in, w);
+    L.rc[k]++;
+    g_evict_t[c.lvl][ekey(c, in.blk)] = now;
+    if (in.owner.ok) {
+      p1wstat_t &o = L.warps[wkey(in.owner)];
+      if (k == R_SELF)
+        o.own_repl++;
+      else
+        o.repl_by_others++;
+    }
+    if (w.ok) L.warps[wkey(w)].caused++;
+  }
+  in.live = false;
+}
+
+void start_inst(p1cache_t &c, p1inst_t &in, u64 blk, mem_fetch *mf, bool wr, u64 now) {
+  p1lvl_t &L = g_lvl[c.lvl];
+  in.reset();
+  in.live = true;
+  in.blk = blk;
+  in.t_alloc = now;
+  in.owner = who_of(mf);
+  in.write_alloc = wr;
+  in.merges = wr ? 0 : 1;
+  if (wr) {  // L2 寫入配置（lazy fetch）：寫入的資料已在 line 裡，視為配置當下就 fill
+    in.filled = true;
+    in.t_fill = now;
+  }
+  if (!wr && in.owner.ok) in.waiters.add(wkey(in.owner));
+  add_bytes(in, mf);
+  L.alloc++;
+  if (wr) L.alloc_wr++;
+  std::unordered_map<u64, u64>::iterator it = g_evict_t[c.lvl].find(ekey(c, blk));
+  if (it != g_evict_t[c.lvl].end()) {
+    u64 d = now >= it->second ? now - it->second : 0;
+    L.refill[d <= 1000 ? 0 : d <= 10000 ? 1 : d <= 100000 ? 2 : 3]++;
+    g_evict_t[c.lvl].erase(it);
+  }
+  if (in.owner.ok) L.warps[wkey(in.owner)].ins++;
+}
+
+// ===================== 輸出 =====================
+const char *LV[2] = {"L1D", "L2"};
+void print_lvl(int l, bool final_block) {
+  p1lvl_t &L = g_lvl[l];
+  const char *n = LV[l];
+  printf("P1_%s_END alloc=%llu alloc_write=%llu ended=%llu repl=%llu inval=%llu write_evict=%llu at_end=%llu other=%llu filled_end=%llu unfilled_end=%llu zero_reuse=%llu dead_repl=%llu\n",
+         n, L.alloc, L.alloc_wr, L.n_end, L.end[E_REPL], L.end[E_INVAL], L.end[E_WEVICT], L.end[E_ATEND], L.end[E_OTHER],
+         L.filled_end, L.unfilled_end, L.zero_reuse, L.dead_repl);
+  printf("P1_%s_HIT total=%llu self=%llu waiter=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu unattr=%llu write_hits=%llu sector_miss=%llu\n",
+         n, L.hits, L.hc[H_SELF], L.hc[H_WAITER], L.hc[H_SAME_CTA], L.hc[H_DIFF_CTA], L.hc[H_DIFF_SM], L.hc[H_UNATTR], L.whits, L.secmiss);
+  printf("P1_%s_REPL self=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu unattr=%llu\n",
+         n, L.rc[R_SELF], L.rc[R_SAME_CTA], L.rc[R_DIFF_CTA], L.rc[R_DIFF_SM], L.rc[R_UNATTR]);
+  if (final_block)
+    printf("P1_%s_REFILL le1k=%llu le10k=%llu le100k=%llu gt100k=%llu never=%llu\n", n,
+           L.refill[0], L.refill[1], L.refill[2], L.refill[3], (u64)g_evict_t[l].size());
+  else
+    printf("P1_%s_REFILL le1k=%llu le10k=%llu le100k=%llu gt100k=%llu\n", n, L.refill[0], L.refill[1], L.refill[2], L.refill[3]);
+  printf("P1_%s_SPACE n=%llu bytes=%llu returned=%llu byte_accesses=%llu conc_sum=%.3f conc_n=%llu sec=%llu,%llu,%llu,%llu,%llu chunk=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu users_warp=%llu users_cta=%llu\n",
+         n, L.filled_end, L.bytes, L.returned, L.byteacc, L.conc, L.conc_n, L.sec[0], L.sec[1], L.sec[2], L.sec[3], L.sec[4],
+         L.ch[0], L.ch[1], L.ch[2], L.ch[3], L.ch[4], L.ch[5], L.ch[6], L.ch[7], L.ch[8], L.sum_uw, L.sum_uc);
+  printf("P1_%s_PATTERN", n);
+  for (int p = 0; p < 16; p++) printf(" p%d%d%d%d=%llu", (p >> 3) & 1, (p >> 2) & 1, (p >> 1) & 1, p & 1, L.pat[p]);
+  printf("\n");
+  u64 ins = 0, hits = 0, own = 0, oth = 0, cau = 0, mx_oth = 0, w_oth = 0;
+  for (std::unordered_map<u64, p1wstat_t>::iterator it = L.warps.begin(); it != L.warps.end(); ++it) {
+    const p1wstat_t &w = it->second;
+    ins += w.ins;
+    hits += w.hits;
+    own += w.own_repl;
+    oth += w.repl_by_others;
+    cau += w.caused;
+    if (w.repl_by_others > mx_oth) mx_oth = w.repl_by_others;
+    if (w.repl_by_others) w_oth++;
+  }
+  printf("P1_%s_WARP warps=%llu inserted=%llu hits=%llu own_repl=%llu repl_by_others=%llu caused=%llu max_repl_by_others=%llu warps_with_repl_by_others=%llu\n",
+         n, (u64)L.warps.size(), ins, hits, own, oth, cau, mx_oth, w_oth);
+  if (l == 0) {
+    for (int b = 0; b < NMB; b++) {
+      const p1mb_t &m = L.mb[b];
+      if (!m.n) continue;
+      printf("P1_L1D_MERGE m=%d n=%llu life=%llu hits=%llu zero=%llu uw=%llu self=%llu waiter=%llu same_cta=%llu diff_cta=%llu unattr=%llu bytes=%llu resid=%llu",
+             b, m.n, m.life, m.hits, m.zero, m.uw, m.hc[H_SELF], m.hc[H_WAITER], m.hc[H_SAME_CTA], m.hc[H_DIFF_CTA], m.hc[H_UNATTR], m.bytes, m.resid);
+      printf(" hh=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu", m.hh[0], m.hh[1], m.hh[2], m.hh[3], m.hh[4], m.hh[5], m.hh[6], m.hh[7], m.hh[8]);
+      printf(" lh=%llu,%llu,%llu,%llu,%llu,%llu\n", m.lh[0], m.lh[1], m.lh[2], m.lh[3], m.lh[4], m.lh[5]);
+    }
+  }
+  u64 hsum = 0, rsum = 0, esum = 0;
+  for (int j = 0; j < N_HCAT; j++) hsum += L.hc[j];
+  for (int j = 0; j < N_RCAT; j++) rsum += L.rc[j];
+  for (int j = 0; j < N_END; j++) esum += L.end[j];
+  printf("P1_%s_CHECK hit_cats_ok=%d repl_cats_ok=%d end_reasons_ok=%d bytes_le_returned=%d hit_no_inst=%llu orphan_fill=%llu stale_fill=%llu repl_no_inst=%llu set_over=%llu\n",
+         n, hsum == L.hits, rsum == L.end[E_REPL], esum == L.n_end, l == 1 || L.bytes <= L.returned, L.hit_no_inst, L.orphan_fill,
+         L.stale_fill, L.repl_no_inst, L.set_over);
+}
+void print_net() {
+  static const char *cls[3] = {"l2hit", "l2pend", "dram"};
+  for (int k = 0; k < 3; k++) {
+    if (!g_net.n[k]) continue;
+    const u64 *s = g_net.seg[k];
+    printf("P1_NET class=%s n=%llu l1q=%llu up_net=%llu rop=%llu l2=%llu dram=%llu l2fill=%llu l2out=%llu down_net=%llu cluster=%llu\n",
+           cls[k], g_net.n[k], s[S_L1Q], s[S_UPNET], s[S_ROP], s[S_L2], s[S_DRAM], s[S_L2FILL], s[S_L2OUT], s[S_DOWNNET], s[S_CLUSTER]);
+  }
+  printf("P1_NET_CHECK bad=%llu\n", g_net.bad);
+  static const char *dir[2] = {"to_mem", "to_sm"};
+  static const char *typ[4] = {"read_req", "write_req", "read_reply", "write_ack"};
+  for (int d = 0; d < 2; d++)
+    for (int t = 0; t < 4; t++)
+      for (int i = 0; i < 2; i++)
+        if (g_pkt.n[d][t][i])
+          printf("P1_PKT dir=%s type=%s inst=%d n=%llu bytes=%llu flits=%llu\n", dir[d], typ[t], i, g_pkt.n[d][t][i],
+                 g_pkt.bytes[d][t][i], g_pkt.flits[d][t][i]);
+  if (g_pkt.other) printf("P1_PKT_CHECK unknown_type=%llu\n", g_pkt.other);
+}
+void clear_all() {
+  g_lvl[0].clear();
+  g_lvl[1].clear();
+  g_net.clear();
+  g_pkt.clear();
+}
+
+// 程式結束：仍存活的 instance 以 at_end 結束，印最後一段（uid=end），並印從未再配置的換出數
+struct p1final_t {
+  ~p1final_t() {
+    if (g_reg.empty() && !g_net.n[0] && !g_net.n[1] && !g_net.n[2]) return;
+    for (std::unordered_map<tag_array *, p1cache_t *>::iterator it = g_reg.begin(); it != g_reg.end(); ++it) {
+      p1cache_t &c = *it->second;
+      for (size_t i = 0; i < c.lines.size(); i++) end_inst(c, c.lines[i], E_ATEND, NULL, g_now);
+    }
+    printf("P1_KERNEL uid=end name=(program_end) kernel_cycles=0\n");
+    print_lvl(0, true);
+    print_lvl(1, true);
+    print_net();
+    fflush(stdout);
+  }
+};
+p1final_t g_final;
+
+}  // namespace
+
+// ===================== 對外介面 =====================
+unsigned long long p1_new_cta() { return ++g_cta_serial; }
+
+void p1_warp_init(unsigned sid, unsigned wid, unsigned dyn_wid, unsigned long long cta_serial) {
+  if (sid >= P1_MAX_SID || wid >= P1_MAX_WID) return;
+  g_wslot[sid][wid].dyn = dyn_wid;
+  g_wslot[sid][wid].cta = cta_serial;
+  g_wslot[sid][wid].ok = true;
+}
+
+void p1_lookup_warp(unsigned sid, unsigned wid, unsigned &dyn, unsigned long long &cta, bool &ok) {
+  ok = false;
+  dyn = 0;
+  cta = 0;
+  if (sid >= P1_MAX_SID || wid >= P1_MAX_WID || !g_wslot[sid][wid].ok) return;
+  dyn = g_wslot[sid][wid].dyn;
+  cta = g_wslot[sid][wid].cta;
+  ok = true;
+}
+
+void p1_access_before(const std::string &name, tag_array *ta, unsigned idx, p1_snap_t &s) {
+  s.use = false;
+  s.occ = false;
+  s.blk = 0;
+  if (idx == (unsigned)-1) return;
+  if (!get_cache(name, ta)) return;
+  cache_block_t *cb = ta->get_block(idx);
+  s.use = true;
+  s.occ = !cb->is_invalid_line();
+  s.blk = cb->m_block_addr;
+}
+
+void p1_access_after(const std::string &name, tag_array *ta, unsigned idx, const p1_snap_t &s, mem_fetch *mf,
+                     bool wr, int probe, int acc, unsigned long long blk, unsigned long long time) {
+  if (!s.use || acc == RESERVATION_FAIL) return;
+  p1cache_t *cp = find_cache(ta);
+  if (!cp) return;
+  p1cache_t &c = *cp;
+  if (time > g_now) g_now = time;
+  p1lvl_t &L = g_lvl[c.lvl];
+  cache_block_t *cb = ta->get_block(idx);
+  bool occ_a = !cb->is_invalid_line();
+  u64 blk_a = cb->m_block_addr;
+  p1inst_t &in = line_of(c, idx);
+  p1who_t w = who_of(mf);
+
+  // 1. 這次存取配置了新 line（可能換出舊的）
+  if (occ_a && blk_a == blk && (!s.occ || s.blk != blk)) {
+    if (in.live) {
+      if (s.occ && in.blk == s.blk)
+        end_inst(c, in, E_REPL, &w, time);
+      else
+        end_inst(c, in, E_OTHER, NULL, time);
+    } else if (s.occ) {
+      L.repl_no_inst++;
+    }
+    start_inst(c, in, blk, mf, wr, time);
+    return;
+  }
+  // 2. 這次存取讓 line 失效（L1D global write 命中時的 write-evict）
+  if (s.occ && s.blk == blk && !occ_a) {
+    if (in.live && in.blk == blk) end_inst(c, in, E_WEVICT, &w, time);
+    return;
+  }
+  // 3. 同一條 line 繼續存活
+  if (!(s.occ && s.blk == blk && occ_a && blk_a == blk)) return;
+  if (!in.live || in.blk != blk) {
+    if (probe == HIT && !wr) L.hit_no_inst++;
+    return;
+  }
+  const bool count_bytes = !(c.lvl == 0 && wr);  // L1D 的空間利用只算讀取（L1D 不做 write allocate）
+  if (probe == HIT) {
+    if (wr) {
+      in.whits++;
+      L.whits++;
+    } else {
+      int k = hit_cls(in, w);
+      in.hits++;
+      in.hc[k]++;
+      L.hits++;
+      L.hc[k]++;
+      if (w.ok) {
+        in.uw.add(wkey(w));
+        in.uc.add(w.cta);
+        L.warps[wkey(w)].hits++;
+      }
+    }
+    if (count_bytes) add_bytes(in, mf);
+  } else if (probe == HIT_RESERVED) {
+    if (!wr) {
+      if (!in.filled) in.merges++;
+      if (w.ok) in.waiters.add(wkey(w));
+    }
+    if (count_bytes) add_bytes(in, mf);
+  } else if (probe == SECTOR_MISS) {
+    L.secmiss++;
+    if (count_bytes) add_bytes(in, mf);
+  }
+}
+
+void p1_fill(const std::string &name, tag_array *ta, unsigned idx, unsigned long long blk, unsigned long long time,
+             unsigned bytes) {
+  if (idx == (unsigned)-1) return;
+  p1cache_t *cp = get_cache(name, ta);
+  if (!cp) return;
+  p1cache_t &c = *cp;
+  if (time > g_now) g_now = time;
+  p1inst_t &in = line_of(c, idx);
+  if (ta->get_block(idx)->m_block_addr != blk) {  // line 已被重新配置給別的 block：過期的回填，不追蹤
+    g_lvl[c.lvl].stale_fill++;
+    return;
+  }
+  if (in.live && in.blk == blk) {
+    if (!in.filled) {
+      in.filled = true;
+      in.t_fill = time;
+    }
+    in.returned += bytes;
+    return;
+  }
+  // 配置後被清空（invalidate）、資料才回來：line 仍被填成有效，建一個身分不明的 orphan instance 繼續追蹤
+  if (in.live) end_inst(c, in, E_OTHER, NULL, time);
+  in.reset();
+  in.live = in.filled = in.orphan = true;
+  in.blk = blk;
+  in.t_alloc = in.t_fill = time;
+  in.returned = bytes;
+  g_lvl[c.lvl].orphan_fill++;
+}
+
+void p1_invalidate_all(tag_array *ta) {
+  p1cache_t *cp = find_cache(ta);
+  if (!cp) return;
+  for (size_t i = 0; i < cp->lines.size(); i++) end_inst(*cp, cp->lines[i], E_INVAL, NULL, g_now);
+}
+
+void p1_invalidate_line(tag_array *ta, unsigned idx) {
+  p1cache_t *cp = find_cache(ta);
+  if (!cp || idx >= cp->lines.size()) return;
+  end_inst(*cp, cp->lines[idx], E_INVAL, NULL, g_now);
+}
+
+void p1_lat(int cls, unsigned long long A, unsigned long long Q, unsigned long long P, unsigned long long I,
+            unsigned long long D, unsigned long long R, unsigned long long H, unsigned long long S,
+            unsigned long long C, unsigned long long T) {
+  if (cls < 0 || cls > 2) return;
+  bool ok = P && S && C && Q <= P && P <= I && H <= S && S <= C && C <= T;
+  if (!ok) {
+    g_net.bad++;
+    return;
+  }
+  u64 *s = g_net.seg[cls];
+  g_net.n[cls]++;
+  s[S_L1Q] += Q - A;
+  s[S_UPNET] += P - Q;
+  s[S_ROP] += I - P;
+  s[S_L2] += (D ? D : H) - I;
+  s[S_DRAM] += D ? R - D : 0;
+  s[S_L2FILL] += D ? H - R : 0;
+  s[S_L2OUT] += S - H;
+  s[S_DOWNNET] += C - S;
+  s[S_CLUSTER] += T - C;
+}
+
+void p1_packet(int dir, mem_fetch *mf, unsigned bytes, unsigned flits) {
+  int t = (int)mf->get_type();
+  if (dir < 0 || dir > 1 || t < 0 || t > 3) {
+    g_pkt.other++;
+    return;
+  }
+  int i = mf->get_access_type() == INST_ACC_R ? 1 : 0;
+  g_pkt.n[dir][t][i]++;
+  g_pkt.bytes[dir][t][i] += bytes;
+  g_pkt.flits[dir][t][i] += flits;
+}
+
+void p1_kernel_end(const std::string &names, const std::string &uids, unsigned long long kernel_cycles) {
+  printf("P1_KERNEL uid=%s name=%s kernel_cycles=%llu\n", uids.c_str(), names.c_str(), kernel_cycles);
+  print_lvl(0, false);
+  print_lvl(1, false);
+  print_net();
+  fflush(stdout);
+  clear_all();
+}

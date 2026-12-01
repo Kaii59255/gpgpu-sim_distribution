@@ -128,7 +128,7 @@ struct p1lvl_t {
   u64 hits, whits, hc[N_HCAT], rc[N_RCAT], refill[4], secmiss;
   u64 sec[5], ch[9], pat[16], bytes, returned, byteacc, conc_n;
   double conc;
-  u64 sum_uw, sum_uc;
+  u64 sum_uw, sum_uc, capped_uw, capped_uc;  // capped = 不同 warp／CTA 超過 SET_CAP 的 instance 數（unique 數只記到上限）
   u64 hit_no_inst, orphan_fill, stale_fill, repl_no_inst, set_over;
   p1mb_t mb[NMB];
   std::unordered_map<u64, p1wstat_t> warps;
@@ -147,7 +147,7 @@ struct p1lvl_t {
     memset(pat, 0, sizeof(pat));
     bytes = returned = byteacc = conc_n = 0;
     conc = 0;
-    sum_uw = sum_uc = 0;
+    sum_uw = sum_uc = capped_uw = capped_uc = 0;
     hit_no_inst = orphan_fill = stale_fill = repl_no_inst = set_over = 0;
     memset(mb, 0, sizeof(mb));
   }
@@ -284,6 +284,8 @@ void end_inst(p1cache_t &c, p1inst_t &in, int reason, const p1who_t *ev, u64 now
     }
     L.sum_uw += in.uw.v.size();
     L.sum_uc += in.uc.v.size();
+    if (in.uw.over) L.capped_uw++;
+    if (in.uc.over) L.capped_uc++;
     if (c.lvl == 0) {
       int b = in.orphan ? 0 : (in.merges >= 33 ? 33 : (int)in.merges);
       p1mb_t &m = L.mb[b];
@@ -365,9 +367,9 @@ void print_lvl(int l, bool final_block) {
            L.refill[0], L.refill[1], L.refill[2], L.refill[3], (u64)g_evict_t[l].size());
   else
     printf("P1_%s_REFILL le1k=%llu le10k=%llu le100k=%llu gt100k=%llu\n", n, L.refill[0], L.refill[1], L.refill[2], L.refill[3]);
-  printf("P1_%s_SPACE n=%llu bytes=%llu returned=%llu byte_accesses=%llu conc_sum=%.3f conc_n=%llu sec=%llu,%llu,%llu,%llu,%llu chunk=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu users_warp=%llu users_cta=%llu\n",
+  printf("P1_%s_SPACE n=%llu bytes=%llu returned=%llu byte_accesses=%llu conc_sum=%.3f conc_n=%llu sec=%llu,%llu,%llu,%llu,%llu chunk=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu users_warp=%llu users_cta=%llu capped_warp=%llu capped_cta=%llu\n",
          n, L.filled_end, L.bytes, L.returned, L.byteacc, L.conc, L.conc_n, L.sec[0], L.sec[1], L.sec[2], L.sec[3], L.sec[4],
-         L.ch[0], L.ch[1], L.ch[2], L.ch[3], L.ch[4], L.ch[5], L.ch[6], L.ch[7], L.ch[8], L.sum_uw, L.sum_uc);
+         L.ch[0], L.ch[1], L.ch[2], L.ch[3], L.ch[4], L.ch[5], L.ch[6], L.ch[7], L.ch[8], L.sum_uw, L.sum_uc, L.capped_uw, L.capped_uc);
   printf("P1_%s_PATTERN", n);
   for (int p = 0; p < 16; p++) printf(" p%d%d%d%d=%llu", (p >> 3) & 1, (p >> 2) & 1, (p >> 1) & 1, p & 1, L.pat[p]);
   printf("\n");

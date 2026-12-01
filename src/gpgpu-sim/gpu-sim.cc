@@ -1260,15 +1260,15 @@ PowerscalingCoefficients *gpgpu_sim::get_scaling_coeffs() {
 
 void gpgpu_sim::print_stats(unsigned long long streamID) {
   gpgpu_ctx->stats->ptx_file_line_stats_write_file();
+  // 計畫 2 Phase I：kernel 名單會在 gpu_print_stat 裡被清掉，所以先記下來
+  std::stringstream p1_names, p1_uids;
+  for (unsigned k = 0; k < m_executed_kernel_names.size(); k++)
+    p1_names << (k ? "," : "") << m_executed_kernel_names[k];
+  for (unsigned k = 0; k < m_executed_kernel_uids.size(); k++)
+    p1_uids << (k ? "," : "") << m_executed_kernel_uids[k];
+  const unsigned long long p1_kcycles = gpu_sim_cycle;
   gpu_print_stat(streamID);
-  {  // 計畫 2 Phase I：每個 kernel 結束印一次 P1_* 統計
-    std::stringstream names, uids;
-    for (unsigned k = 0; k < m_executed_kernel_names.size(); k++)
-      names << (k ? "," : "") << m_executed_kernel_names[k];
-    for (unsigned k = 0; k < m_executed_kernel_uids.size(); k++)
-      uids << (k ? "," : "") << m_executed_kernel_uids[k];
-    p1_kernel_end(names.str(), uids.str(), gpu_sim_cycle);
-  }
+  p1_kernel_end(p1_names.str(), p1_uids.str(), p1_kcycles);  // 每個 kernel 結束印一次 P1_*
 
   if (g_network_mode) {
     printf(

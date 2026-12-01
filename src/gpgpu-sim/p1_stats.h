@@ -33,6 +33,10 @@ void p1_access_after(const std::string &name, tag_array *ta, unsigned idx,
 // baseline_cache::fill：資料回到 cache（bytes = 這次回來的 bytes）
 void p1_fill(const std::string &name, tag_array *ta, unsigned idx,
              unsigned long long blk, unsigned long long time, unsigned bytes);
+// baseline_cache::force_tag_access：cudaMemcpy 直接把資料填進 L2（表 4.1 開了 -gpgpu_perf_sim_memcpy）
+void p1_memcpy_after(const std::string &name, tag_array *ta, unsigned idx,
+                     const p1_snap_t &s, unsigned long long blk,
+                     unsigned long long time);
 // tag_array::invalidate（整個清空）與 tag_array::flush（只清 modified 的 line）
 void p1_invalidate_all(tag_array *ta);
 void p1_invalidate_line(tag_array *ta, unsigned idx);

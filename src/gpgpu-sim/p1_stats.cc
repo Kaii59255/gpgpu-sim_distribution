@@ -68,15 +68,15 @@ struct p1sset_t {
   }
 };
 
-// hit 分類：0 self、1 merged-waiter、2 同 CTA 其他 warp、3 同 SM 其他 CTA、4 其他 SM、5 unattributed
-enum { H_SELF = 0, H_WAITER, H_SAME_CTA, H_DIFF_CTA, H_DIFF_SM, H_UNATTR, N_HCAT };
-// replacement 分類：0 self、1 同 CTA、2 同 SM 其他 CTA、3 其他 SM、4 unattributed
-enum { R_SELF = 0, R_SAME_CTA, R_DIFF_CTA, R_DIFF_SM, R_UNATTR, N_RCAT };
-// 結束原因
-enum { E_REPL = 0, E_INVAL, E_WEVICT, E_ATEND, E_OTHER, N_END };
+// hit 分類：self、merged-waiter、同 CTA 其他 warp、同 SM 其他 CTA、其他 SM、host（命中 cudaMemcpy 填進 L2 的資料）、unattributed
+enum { H_SELF = 0, H_WAITER, H_SAME_CTA, H_DIFF_CTA, H_DIFF_SM, H_HOST, H_UNATTR, N_HCAT };
+// replacement 分類（換出者 vs fill owner）：self、同 CTA、同 SM 其他 CTA、其他 SM、host（被換出的是 memcpy 資料）、unattributed
+enum { R_SELF = 0, R_SAME_CTA, R_DIFF_CTA, R_DIFF_SM, R_HOST, R_UNATTR, N_RCAT };
+// 結束原因：被 warp 的配置換出、清空、write-evict、程式結束、被 memcpy 換出、其他
+enum { E_REPL = 0, E_INVAL, E_WEVICT, E_ATEND, E_MEMCPY, E_OTHER, N_END };
 
 struct p1inst_t {
-  bool live, filled, write_alloc, orphan;
+  bool live, filled, write_alloc, orphan, memcpy;  // memcpy = cudaMemcpy 直接填進 L2 的 line
   u64 blk, t_alloc, t_fill;
   p1who_t owner;
   unsigned merges;  // fill 前被接受的讀取數（含第一次）
@@ -87,7 +87,7 @@ struct p1inst_t {
   u64 byteacc, returned;
   p1inst_t() { reset(); }
   void reset() {
-    live = filled = write_alloc = orphan = false;
+    live = filled = write_alloc = orphan = memcpy = false;
     blk = t_alloc = t_fill = 0;
     owner.ok = false;
     owner.sm = owner.dyn = 0;
@@ -123,7 +123,7 @@ struct p1wstat_t {
   u64 ins, hits, own_repl, repl_by_others, caused;
 };
 struct p1lvl_t {
-  u64 alloc, alloc_wr, n_end, end[N_END], filled_end, unfilled_end, dead_repl,
+  u64 alloc, alloc_wr, alloc_memcpy, n_end, end[N_END], filled_end, unfilled_end, dead_repl,
       zero_reuse;
   u64 hits, whits, hc[N_HCAT], rc[N_RCAT], refill[4], secmiss;
   u64 sec[5], ch[9], pat[16], bytes, returned, byteacc, conc_n;
@@ -135,7 +135,7 @@ struct p1lvl_t {
   void clear() {
     std::unordered_map<u64, p1wstat_t> empty;
     warps.swap(empty);
-    alloc = alloc_wr = n_end = filled_end = unfilled_end = dead_repl =
+    alloc = alloc_wr = alloc_memcpy = n_end = filled_end = unfilled_end = dead_repl =
         zero_reuse = 0;
     memset(end, 0, sizeof(end));
     hits = whits = secmiss = 0;
@@ -181,6 +181,7 @@ inline int lbucket(u64 l) {
   return l < 100 ? 0 : l < 200 ? 1 : l < 400 ? 2 : l < 800 ? 3 : l < 1600 ? 4 : 5;
 }
 int hit_cls(const p1inst_t &in, const p1who_t &w) {
+  if (in.memcpy) return H_HOST;
   if (!w.ok || !in.owner.ok) return H_UNATTR;
   if (w.sm == in.owner.sm && w.dyn == in.owner.dyn) return H_SELF;
   if (in.waiters.has(wkey(w))) return H_WAITER;
@@ -189,6 +190,7 @@ int hit_cls(const p1inst_t &in, const p1who_t &w) {
   return H_DIFF_SM;
 }
 int repl_cls(const p1inst_t &in, const p1who_t &w) {
+  if (in.memcpy) return R_HOST;
   if (!w.ok || !in.owner.ok) return R_UNATTR;
   if (w.sm == in.owner.sm && w.dyn == in.owner.dyn) return R_SELF;
   if (w.cta == in.owner.cta) return R_SAME_CTA;
@@ -351,13 +353,13 @@ const char *LV[2] = {"L1D", "L2"};
 void print_lvl(int l, bool final_block) {
   p1lvl_t &L = g_lvl[l];
   const char *n = LV[l];
-  printf("P1_%s_END alloc=%llu alloc_write=%llu ended=%llu repl=%llu inval=%llu write_evict=%llu at_end=%llu other=%llu filled_end=%llu unfilled_end=%llu zero_reuse=%llu dead_repl=%llu\n",
-         n, L.alloc, L.alloc_wr, L.n_end, L.end[E_REPL], L.end[E_INVAL], L.end[E_WEVICT], L.end[E_ATEND], L.end[E_OTHER],
+  printf("P1_%s_END alloc=%llu alloc_write=%llu alloc_memcpy=%llu ended=%llu repl=%llu inval=%llu write_evict=%llu at_end=%llu memcpy_repl=%llu other=%llu filled_end=%llu unfilled_end=%llu zero_reuse=%llu dead_repl=%llu\n",
+         n, L.alloc, L.alloc_wr, L.alloc_memcpy, L.n_end, L.end[E_REPL], L.end[E_INVAL], L.end[E_WEVICT], L.end[E_ATEND], L.end[E_MEMCPY], L.end[E_OTHER],
          L.filled_end, L.unfilled_end, L.zero_reuse, L.dead_repl);
-  printf("P1_%s_HIT total=%llu self=%llu waiter=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu unattr=%llu write_hits=%llu sector_miss=%llu\n",
-         n, L.hits, L.hc[H_SELF], L.hc[H_WAITER], L.hc[H_SAME_CTA], L.hc[H_DIFF_CTA], L.hc[H_DIFF_SM], L.hc[H_UNATTR], L.whits, L.secmiss);
-  printf("P1_%s_REPL self=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu unattr=%llu\n",
-         n, L.rc[R_SELF], L.rc[R_SAME_CTA], L.rc[R_DIFF_CTA], L.rc[R_DIFF_SM], L.rc[R_UNATTR]);
+  printf("P1_%s_HIT total=%llu self=%llu waiter=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu host=%llu unattr=%llu write_hits=%llu sector_miss=%llu\n",
+         n, L.hits, L.hc[H_SELF], L.hc[H_WAITER], L.hc[H_SAME_CTA], L.hc[H_DIFF_CTA], L.hc[H_DIFF_SM], L.hc[H_HOST], L.hc[H_UNATTR], L.whits, L.secmiss);
+  printf("P1_%s_REPL self=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu host=%llu unattr=%llu\n",
+         n, L.rc[R_SELF], L.rc[R_SAME_CTA], L.rc[R_DIFF_CTA], L.rc[R_DIFF_SM], L.rc[R_HOST], L.rc[R_UNATTR]);
   if (final_block)
     printf("P1_%s_REFILL le1k=%llu le10k=%llu le100k=%llu gt100k=%llu never=%llu\n", n,
            L.refill[0], L.refill[1], L.refill[2], L.refill[3], (u64)g_evict_t[l].size());
@@ -573,6 +575,28 @@ void p1_fill(const std::string &name, tag_array *ta, unsigned idx, unsigned long
   in.t_alloc = in.t_fill = time;
   in.returned = bytes;
   g_lvl[c.lvl].orphan_fill++;
+}
+
+void p1_memcpy_after(const std::string &name, tag_array *ta, unsigned idx, const p1_snap_t &s,
+                     unsigned long long blk, unsigned long long time) {
+  if (!s.use) return;
+  p1cache_t *cp = find_cache(ta);
+  if (!cp) return;
+  p1cache_t &c = *cp;
+  if (time > g_now) g_now = time;
+  cache_block_t *cb = ta->get_block(idx);
+  if (cb->is_invalid_line() || cb->m_block_addr != blk || (s.occ && s.blk == blk)) return;  // 沒有新配置（只補 sector）
+  p1lvl_t &L = g_lvl[c.lvl];
+  p1inst_t &in = line_of(c, idx);
+  if (in.live)
+    end_inst(c, in, E_MEMCPY, NULL, time);
+  else if (s.occ)
+    L.repl_no_inst++;
+  in.reset();
+  in.live = in.filled = in.memcpy = true;
+  in.blk = blk;
+  in.t_alloc = in.t_fill = time;
+  L.alloc_memcpy++;
 }
 
 void p1_invalidate_all(tag_array *ta) {

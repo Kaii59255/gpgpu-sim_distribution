@@ -37,6 +37,7 @@
 #include "../abstract_hardware_model.h"
 #include "../tr1_hash_map.h"
 #include "gpu-misc.h"
+#include "p1_stats.h"
 #include "mem_fetch.h"
 
 #include <iostream>
@@ -1379,7 +1380,14 @@ class baseline_cache : public cache_t {
   void force_tag_access(new_addr_type addr, unsigned time,
                         mem_access_sector_mask_t mask) {
     mem_access_byte_mask_t byte_mask;
+    // 計畫 2 Phase I：cudaMemcpy 直接填 L2（-gpgpu_perf_sim_memcpy），繞過 access，另外記錄
+    unsigned p1_idx = (unsigned)-1;
+    m_tag_array->probe(addr, p1_idx, mask, true);  // const，只查不改
+    p1_snap_t p1s;
+    p1_access_before(m_name, m_tag_array, p1_idx, p1s);
     m_tag_array->fill(addr, time, mask, byte_mask, true);
+    p1_memcpy_after(m_name, m_tag_array, p1_idx, p1s, m_config.block_addr(addr),
+                    time);
   }
 
  protected:

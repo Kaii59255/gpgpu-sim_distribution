@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-24T14:55:57Z",
-  "updated_at": "2026-11-24T15:02:35Z",
+  "updated_at": "2026-12-03T12:45:55Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -95,9 +95,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6e1c6afa5e2c49d3819a098f5c17746c3d4ba9a35742a06a95be41915acfa033",
-      "size": 28165,
-      "normalized_sha256": "6e1c6afa5e2c49d3819a098f5c17746c3d4ba9a35742a06a95be41915acfa033"
+      "sha256": "eab1d3f326e45f5ab6dca1f44dbd30c10807c472be34f15161e6724462d315aa",
+      "size": 28596,
+      "normalized_sha256": "eab1d3f326e45f5ab6dca1f44dbd30c10807c472be34f15161e6724462d315aa"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -611,9 +611,9 @@
     },
     "libcuda/cuda_runtime_api.cc": {
       "role": "index",
-      "sha256": "217b78e7acf73840e993a1cca65291538a3e6580458ce30b2217786c09669671",
+      "sha256": "96f6d0a85a4d6d45a153b40cae1df4a767c55562385a946cf29884be150cbf19",
       "size": 246608,
-      "normalized_sha256": "217b78e7acf73840e993a1cca65291538a3e6580458ce30b2217786c09669671"
+      "normalized_sha256": "96f6d0a85a4d6d45a153b40cae1df4a767c55562385a946cf29884be150cbf19"
     },
     "libcuda/cuobjdump.h": {
       "role": "index",
@@ -731,9 +731,9 @@
     },
     "src/cuda-sim/cuda-sim.cc": {
       "role": "index",
-      "sha256": "722f5ce3ca573a569e8a106613f0e8704d2ca23c7e3fcd46ce5823405544ddd4",
+      "sha256": "b1bddd5f391013fe76c5785b4daa47f0a1093b7004277d769ac983db6e23742d",
       "size": 98649,
-      "normalized_sha256": "722f5ce3ca573a569e8a106613f0e8704d2ca23c7e3fcd46ce5823405544ddd4"
+      "normalized_sha256": "b1bddd5f391013fe76c5785b4daa47f0a1093b7004277d769ac983db6e23742d"
     },
     "src/cuda-sim/cuda-sim.h": {
       "role": "index",
@@ -791,9 +791,9 @@
     },
     "src/cuda-sim/instructions.cc": {
       "role": "index",
-      "sha256": "450427eb46a3d4bddf057476dc0a7f3783ddcf1121d9d35d2a6422a174e9d4f9",
+      "sha256": "c7ada9d842e21c0256626a7354b647506b4398422c7b4d3663cb3eecfa13f985",
       "size": 199736,
-      "normalized_sha256": "450427eb46a3d4bddf057476dc0a7f3783ddcf1121d9d35d2a6422a174e9d4f9"
+      "normalized_sha256": "c7ada9d842e21c0256626a7354b647506b4398422c7b4d3663cb3eecfa13f985"
     },
     "src/cuda-sim/memory.cc": {
       "role": "index",

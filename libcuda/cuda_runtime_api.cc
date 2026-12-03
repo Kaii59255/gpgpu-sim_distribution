@@ -1215,11 +1215,15 @@ __host__ cudaError_t CUDARTAPI cudaMallocArrayInternal(
   (*array)->height = height;
   (*array)->size = size;
   (*array)->dimensions = 2;
-  ((*array)->devPtr32) =
-      (int)(long long)context->get_device()->get_gpgpu()->gpu_mallocarray(size);
+  // devPtr 直接用 64 位元的配置結果。原本由 int 的 devPtr32 轉回，裝置位址
+  // >= 0x80000000（GPGPU-Sim 從 0xC0000000 開始配置）會被符號擴展成
+  // 0xFFFFFFFF_Cxxxxxxx：cudaMemcpyToArray 寫到那裡，tex_impl 卻從 32 位元的
+  // devPtr32 讀，2D texture 全部讀到 0（MUM 因此沒有任何比對結果）。
+  void *arr_ptr = context->get_device()->get_gpgpu()->gpu_mallocarray(size);
+  ((*array)->devPtr32) = (int)(long long)arr_ptr;
   printf("GPGPU-Sim PTX: cudaMallocArray: devPtr32 = %d\n",
          ((*array)->devPtr32));
-  ((*array)->devPtr) = (void *)(long long)((*array)->devPtr32);
+  ((*array)->devPtr) = arr_ptr;
   if (((*array)->devPtr)) {
     return g_last_cudaError = cudaSuccess;
   } else {

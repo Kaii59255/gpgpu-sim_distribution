@@ -1942,7 +1942,7 @@ __host__ cudaError_t CUDARTAPI cudaBindTextureInternal(
     size_t *offset, const struct textureReference *texref, const void *devPtr,
     const struct cudaChannelFormatDesc *desc, size_t size __dv(UINT_MAX),
     gpgpu_context *gpgpu_ctx = NULL) {
-#if (CUDART_VERSION <= 1200)
+#if (CUDART_VERSION < 12000)
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;
@@ -1986,7 +1986,7 @@ __host__ cudaError_t CUDARTAPI cudaBindTextureInternal(
 __host__ cudaError_t CUDARTAPI cudaBindTextureToArrayInternal(
     const struct textureReference *texref, const struct cudaArray *array,
     const struct cudaChannelFormatDesc *desc, gpgpu_context *gpgpu_ctx = NULL) {
-#if (CUDART_VERSION <= 1200)
+#if (CUDART_VERSION < 12000)
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;
@@ -2010,7 +2010,7 @@ __host__ cudaError_t CUDARTAPI cudaBindTextureToArrayInternal(
 
 __host__ cudaError_t CUDARTAPI cudaUnbindTextureInternal(
     const struct textureReference *texref, gpgpu_context *gpgpu_ctx = NULL) {
-#if (CUDART_VERSION <= 1200)
+#if (CUDART_VERSION < 12000)
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;

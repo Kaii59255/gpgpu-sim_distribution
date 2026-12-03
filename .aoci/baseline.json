@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-24T14:55:57Z",
-  "updated_at": "2026-12-03T12:45:34Z",
+  "updated_at": "2026-12-03T14:48:41Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -95,9 +95,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "039d6558fcd169874ef73ff337c9357fd07c0c28ac43d153831a9cc8cce58722",
-      "size": 30641,
-      "normalized_sha256": "039d6558fcd169874ef73ff337c9357fd07c0c28ac43d153831a9cc8cce58722"
+      "sha256": "01fcf36be7bf28b42048904976fa40c8f1b9fa1a15ee8148def8c7113d4a81c5",
+      "size": 30812,
+      "normalized_sha256": "01fcf36be7bf28b42048904976fa40c8f1b9fa1a15ee8148def8c7113d4a81c5"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -611,9 +611,9 @@
     },
     "libcuda/cuda_runtime_api.cc": {
       "role": "index",
-      "sha256": "96f6d0a85a4d6d45a153b40cae1df4a767c55562385a946cf29884be150cbf19",
-      "size": 246608,
-      "normalized_sha256": "96f6d0a85a4d6d45a153b40cae1df4a767c55562385a946cf29884be150cbf19"
+      "sha256": "63242e43c0cfd147935919223b22cd5cb7fbd507ac6f9f030fd6c30406ff7453",
+      "size": 246956,
+      "normalized_sha256": "63242e43c0cfd147935919223b22cd5cb7fbd507ac6f9f030fd6c30406ff7453"
     },
     "libcuda/cuobjdump.h": {
       "role": "index",

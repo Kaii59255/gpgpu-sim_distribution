@@ -910,7 +910,9 @@ void p1r_access(const std::string &name, tag_array *ta, mem_fetch *mf, bool rf, 
   if (!g_tr_init) tr_open();
   p1r_lvl_t &L = g_rl[c->lvl];
   std::unordered_map<mem_fetch *, p1r_ep_t>::iterator it = c->open.find(mf);
-  u64 blk = mf->get_addr();
+  // 用 128B line 位址比對：L1D 的請求被接受（新 miss）時 send_read_request 會把 mf 的位址改成 MSHR 位址，
+  // 所以接受那一次的位址可能和 RF 時不同（第一版用完整位址比對，L1D 有一半事件被誤判為 lost）
+  u64 blk = (u64)mf->get_addr() & ~(u64)127;
   if (it != c->open.end() && it->second.blk != blk) {  // 同一個指標換成別的請求（不應發生）：舊事件作廢
     L.lost++;
     c->open.erase(it);

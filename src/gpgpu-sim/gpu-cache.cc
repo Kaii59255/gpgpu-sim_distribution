@@ -66,7 +66,10 @@ struct rf_counter_t {
   }
 };
 static rf_counter_t g_rf_counter;
+// 計畫 2 Phase I-c：最近一次 RF 的原因（data_cache::access 開始時設 -1，結束時交給 p1r_access）
+static int g_p1r_reason = -1;
 static inline int rf_count(const std::string &name, int reason) {
+  g_p1r_reason = reason;
   std::vector<unsigned long long> &v = g_rf_counter.by_cache[name];
   if (v.empty()) v.assign(NUM_CACHE_RESERVATION_FAIL_STATUS, 0);
   v[reason]++;
@@ -1649,13 +1652,19 @@ bool baseline_cache::bandwidth_management::fill_port_free() const {
 /// Sends next request to lower level of memory
 void baseline_cache::cycle() {
   mshr_note_cycle(m_name, m_mshrs.num_used(), m_config.m_mshr_entries);
+  unsigned p1r_mq = m_miss_queue.size();  // Phase I-c：這個 cycle 開始時的 miss queue 長度
+  bool p1r_blocked = false;               // 有東西要送但下游（memport）沒空間
   if (!m_miss_queue.empty()) {
     mem_fetch *mf = m_miss_queue.front();
     if (!m_memport->full(mf->size(), mf->get_is_write())) {
       m_miss_queue.pop_front();
       m_memport->push(mf);
+    } else {
+      p1r_blocked = true;
     }
   }
+  p1r_cycle(m_name, m_tag_array, p1r_mq, m_config.m_miss_queue_size,
+            p1r_blocked, m_mshrs.num_used(), m_config.m_mshr_entries);
   bool data_port_busy = !m_bandwidth_management.data_port_free();
   bool fill_port_busy = !m_bandwidth_management.fill_port_free();
   m_stats.sample_cache_port_utility(data_port_busy, fill_port_busy);
@@ -2432,10 +2441,27 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
       m_tag_array->probe(block_addr, cache_index, mf, mf->is_write(), true);
   p1_snap_t p1s;  // 計畫 2 Phase I：存取前這條 line 的狀態
   p1_access_before(m_name, m_tag_array, cache_index, p1s);
+  g_p1r_reason = -1;
   enum cache_request_status access_status =
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
   p1_access_after(m_name, m_tag_array, cache_index, p1s, mf, wr, probe_status,
                   access_status, block_addr, time);
+  {  // 計畫 2 Phase I-c：RF 當下情境（只讀狀態，不影響模擬）
+    p1r_ctx_t rc;
+    memset(&rc, 0, sizeof(rc));
+    bool rf = access_status == RESERVATION_FAIL;
+    if (rf) {
+      rc.mshr_used = m_mshrs.num_used();
+      rc.mshr_cap = m_config.m_mshr_entries;
+      rc.mq = m_miss_queue.size();
+      rc.mq_cap = m_config.m_miss_queue_size;
+      rc.set = m_config.set_index(block_addr);
+      rc.assoc = m_config.m_assoc;
+      new_addr_type ma = m_config.mshr_addr(mf->get_addr());
+      rc.tgt_merge = m_mshrs.probe(ma) ? m_mshrs.merged_count(ma) : 0;
+    }
+    p1r_access(m_name, m_tag_array, mf, rf, g_p1r_reason, rc, time);
+  }
   x4_note_read(m_name, wr, probe_status, access_status);  // XSM4
   m_stats.inc_stats(mf->get_access_type(),
                     m_stats.select_stats_status(probe_status, access_status),

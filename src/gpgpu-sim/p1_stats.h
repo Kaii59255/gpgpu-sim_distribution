@@ -51,6 +51,22 @@ void p1_lat(int cls, unsigned long long A, unsigned long long Q,
 // 封包送進 ICNT 時：dir 0 = SM→L2（shader.cc），1 = L2→SM（gpu-sim.cc）
 void p1_packet(int dir, mem_fetch *mf, unsigned bytes, unsigned flits);
 
+// ---- Phase I-c：RF 當下情境（行首 P1R_；規格見研究倉庫 plan2/PROGRESS.md 第 11 節）----
+// RF 當下 cache 的狀態（只有 RF 時才需要填）
+struct p1r_ctx_t {
+  unsigned mshr_used, mshr_cap;  // 使用中的 MSHR entry、上限
+  unsigned mq, mq_cap;           // miss queue 長度、上限
+  unsigned set, assoc;           // 目標 set、路數（line 配置失敗時看整個 set）
+  unsigned tgt_merge;            // 目標 block 已有 MSHR entry 時，它已合併的請求數（沒有 = 0）
+};
+// data_cache::access 結束時呼叫（每次存取，含 RF）；rf_reason = 這次 RF 的原因（非 RF 為 -1）
+void p1r_access(const std::string &name, tag_array *ta, mem_fetch *mf, bool rf,
+                int rf_reason, const p1r_ctx_t &ctx, unsigned long long time);
+// baseline_cache::cycle：這個 cycle 的 miss queue 長度、下游（memport）是否擋住、MSHR 占用
+void p1r_cycle(const std::string &name, tag_array *ta, unsigned mq,
+               unsigned mq_cap, bool blocked, unsigned mshr_used,
+               unsigned mshr_cap);
+
 // ---- 每個 kernel 結束（gpu-sim.cc 的 print_stats）----
 void p1_kernel_end(const std::string &names, const std::string &uids,
                    unsigned long long kernel_cycles);

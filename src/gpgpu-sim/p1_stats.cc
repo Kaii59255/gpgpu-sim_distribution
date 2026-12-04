@@ -4,6 +4,7 @@
 
 #include <bitset>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -430,6 +431,244 @@ void clear_all() {
   g_pkt.clear();
 }
 
+
+// ===================== Phase I-c：RF 當下情境（P1R_*；plan2/PROGRESS.md 第 11 節）=====================
+// 事件（episode）= 同一個請求（同一個 mem_fetch，L1D 的 latency queue 與 L2 的 icnt→L2 queue 重試時都沿用同一個）
+// 從第一次 RF 到被接受；嘗試次數（attempt）= 每次 RF 都算（= 舊的 RF_BREAKDOWN）。
+// 當下狀態只在事件的第一次 RF 記錄，避免卡越久的請求權重越大（舊研究 13.1 第 2 點）。
+const int NRF = NUM_CACHE_RESERVATION_FAIL_STATUS;
+const char *RFN[NRF] = {"line_alloc", "miss_queue", "mshr_entry", "mshr_merge", "rw_pending"};
+const int NDB = 12;  // 事件持續 cycles 的 bucket：0、1、2-3、4-7、…、512-1023、>=1024
+inline int dbucket(u64 d) {
+  int b = 0;
+  while (d && b < NDB - 1) {
+    d >>= 1;
+    b++;
+  }
+  return b;
+}
+struct p1hist_t {  // 0..上限 的整數分布
+  std::vector<u64> h;
+  void add(unsigned v) {
+    if (v >= h.size()) h.resize(v + 1, 0);
+    h[v]++;
+  }
+  void clear() { h.clear(); }
+  void print(const char *key) const {
+    printf(" %s=", key);
+    if (h.empty()) {
+      printf("-");
+      return;
+    }
+    for (size_t i = 0; i < h.size(); i++) printf(i ? ",%llu" : "%llu", h[i]);
+  }
+};
+struct p1r_snap_t {
+  u64 n, mshr_full, mq_full, set_allres, blocked, tgt_sum;
+  p1hist_t mshr, mq, setres;
+  void clear() {
+    n = mshr_full = mq_full = set_allres = blocked = tgt_sum = 0;
+    mshr.clear();
+    mq.clear();
+    setres.clear();
+  }
+};
+struct p1r_laf_t {  // line 配置失敗：目標 set 的每一路為什麼不能用
+  u64 n, oldest_sum, youngest_sum, lh[6], rel[N_RCAT], reserved, modified_block, no_inst;
+  void clear() { memset(this, 0, sizeof(*this)); }
+};
+struct p1r_lvl_t {
+  u64 accepted, attempts, unknown, started, closed, lost, changed;
+  u64 att[NRF], ep[NRF], closed_r[NRF], dur_sum[NRF], att_sum[NRF], dur[NRF][NDB];
+  p1r_snap_t snap[NRF];
+  p1r_laf_t laf;
+  u64 cycles, mq_nonempty, mq_full, blocked, mshr_full;
+  p1hist_t mq_cyc, mshr_cyc;
+  void clear() {
+    accepted = attempts = unknown = started = closed = lost = changed = 0;
+    memset(att, 0, sizeof(att));
+    memset(ep, 0, sizeof(ep));
+    memset(closed_r, 0, sizeof(closed_r));
+    memset(dur_sum, 0, sizeof(dur_sum));
+    memset(att_sum, 0, sizeof(att_sum));
+    memset(dur, 0, sizeof(dur));
+    for (int r = 0; r < NRF; r++) snap[r].clear();
+    laf.clear();
+    cycles = mq_nonempty = mq_full = blocked = mshr_full = 0;
+    mq_cyc.clear();
+    mshr_cyc.clear();
+  }
+  p1r_lvl_t() { clear(); }
+};
+p1r_lvl_t g_rl[2];
+struct p1r_ep_t {
+  u64 t0, id, blk;
+  unsigned att;
+  int r0;
+  bool changed, traced;
+};
+struct p1r_cache_t {
+  int lvl;
+  unsigned id;
+  bool blocked;  // 最近一個 cycle 下游是否擋住
+  std::unordered_map<mem_fetch *, p1r_ep_t> open;
+};
+std::unordered_map<tag_array *, p1r_cache_t *> g_rreg;
+tag_array *g_rlast_ta = NULL;
+p1r_cache_t *g_rlast_c = NULL;
+u64 g_ep_serial = 0;
+p1r_cache_t *rcache(const std::string &name, tag_array *ta) {
+  if (ta == g_rlast_ta) return g_rlast_c;
+  std::unordered_map<tag_array *, p1r_cache_t *>::iterator it = g_rreg.find(ta);
+  p1r_cache_t *c = NULL;
+  if (it != g_rreg.end()) {
+    c = it->second;
+  } else {
+    int lvl = -1;
+    if (name.compare(0, 3, "L1D") == 0)
+      lvl = 0;
+    else if (name.compare(0, 2, "L2") == 0)
+      lvl = 1;
+    if (lvl >= 0) {
+      c = new p1r_cache_t;
+      c->lvl = lvl;
+      c->id = (lvl == 0 ? 0 : 1000) + trailing_num(name);
+      c->blocked = false;
+    }
+    g_rreg[ta] = c;  // 不追蹤的 cache 也記下（值為 NULL），下次不用再比對名稱
+  }
+  g_rlast_ta = ta;
+  g_rlast_c = c;
+  return c;
+}
+// 事件層級 trace（研究計畫的 reservation_fail.csv）：環境變數 P1R_TRACE=檔名 才輸出；
+// P1R_TRACE_EVERY=k 每 k 個事件取 1 個（取到的事件記下每次嘗試與被接受），P1R_TRACE_MAX 為最多列數
+FILE *g_tr = NULL;
+bool g_tr_init = false;
+u64 g_tr_every = 1, g_tr_max = 200000, g_tr_rows = 0;
+void tr_open() {
+  g_tr_init = true;
+  const char *f = getenv("P1R_TRACE");
+  if (!f || !*f) return;
+  g_tr = fopen(f, "w");
+  if (!g_tr) return;
+  const char *e = getenv("P1R_TRACE_EVERY");
+  const char *m = getenv("P1R_TRACE_MAX");
+  if (e && atoll(e) > 0) g_tr_every = atoll(e);
+  if (m && atoll(m) > 0) g_tr_max = atoll(m);
+  fprintf(g_tr, "cycle,cache,event,episode,attempt,reason,sid,warp,cta,pc,block,set,mshr_used,mshr_cap,missq,missq_cap,set_reserved,downstream_blocked,target_merge\n");
+}
+void tr_row(const p1r_cache_t &c, const char *ev, const p1r_ep_t &e, int reason, mem_fetch *mf,
+            const p1r_ctx_t *x, unsigned setres, u64 now) {
+  if (!g_tr || g_tr_rows >= g_tr_max) return;
+  g_tr_rows++;
+  p1who_t w = who_of(mf);
+  fprintf(g_tr, "%llu,%s%u,%s,%llu,%u,%s,%d,%d,%lld,%llu,0x%llx,", now, c.lvl ? "L2_" : "L1D_", c.lvl ? c.id - 1000 : c.id,
+          ev, e.id, e.att, reason >= 0 && reason < NRF ? RFN[reason] : "-", w.ok ? (int)w.sm : -1,
+          w.ok ? (int)w.dyn : -1, w.ok ? (long long)w.cta : -1LL, (u64)mf->get_pc(), (u64)mf->get_addr());
+  if (x)
+    fprintf(g_tr, "%u,%u,%u,%u,%u,%u,%d,%u\n", x->set, x->mshr_used, x->mshr_cap, x->mq, x->mq_cap, setres, c.blocked ? 1 : 0,
+            x->tgt_merge);
+  else
+    fprintf(g_tr, ",,,,,,,\n");
+}
+// 事件第一次 RF：記下當下狀態；line 配置失敗時看目標 set 的每一路
+void rf_snapshot(p1r_cache_t &rc, tag_array *ta, int r, mem_fetch *mf, const p1r_ctx_t &x, u64 now,
+                 unsigned &setres_out) {
+  p1r_lvl_t &L = g_rl[rc.lvl];
+  p1r_snap_t &S = L.snap[r];
+  unsigned setres = 0, modb = 0;
+  u64 oldest = 0, youngest = (u64)-1;
+  bool any = false;
+  p1cache_t *pc = find_cache(ta);
+  p1who_t req = who_of(mf);
+  u64 rel[N_RCAT];
+  memset(rel, 0, sizeof(rel));
+  u64 noinst = 0;
+  for (unsigned w = 0; w < x.assoc; w++) {
+    unsigned idx = x.set * x.assoc + w;
+    cache_block_t *b = ta->get_block(idx);
+    if (b->is_reserved_line()) {
+      setres++;
+      const p1inst_t *in = (pc && idx < pc->lines.size() && pc->lines[idx].live) ? &pc->lines[idx] : NULL;
+      if (in) {
+        u64 age = now >= in->t_alloc ? now - in->t_alloc : 0;
+        if (!any || age > oldest) oldest = age;
+        if (!any || age < youngest) youngest = age;
+        any = true;
+        rel[repl_cls(*in, req)]++;
+      } else {
+        noinst++;
+      }
+    } else if (b->is_modified_line()) {
+      modb++;
+    }
+  }
+  S.n++;
+  S.mshr.add(x.mshr_used);
+  S.mq.add(x.mq);
+  S.setres.add(setres);
+  if (x.mshr_used >= x.mshr_cap) S.mshr_full++;
+  if (x.mq >= x.mq_cap) S.mq_full++;
+  if (setres >= x.assoc) S.set_allres++;
+  if (rc.blocked) S.blocked++;
+  S.tgt_sum += x.tgt_merge;
+  if (r == LINE_ALLOC_FAIL) {
+    p1r_laf_t &A = L.laf;
+    A.n++;
+    A.reserved += setres;
+    A.modified_block += modb;
+    A.no_inst += noinst;
+    for (int k = 0; k < N_RCAT; k++) A.rel[k] += rel[k];
+    if (any) {
+      A.oldest_sum += oldest;
+      A.youngest_sum += youngest;
+      A.lh[lbucket(oldest)]++;
+    }
+  }
+  setres_out = setres;
+}
+void print_p1r(int l, bool final_block) {
+  p1r_lvl_t &L = g_rl[l];
+  const char *n = LV[l];
+  u64 open = 0;
+  for (std::unordered_map<tag_array *, p1r_cache_t *>::iterator it = g_rreg.begin(); it != g_rreg.end(); ++it)
+    if (it->second && it->second->lvl == l) open += it->second->open.size();
+  printf("P1R_%s_ACC accepted=%llu rf_attempts=%llu unknown_reason=%llu episodes_started=%llu episodes_closed=%llu open_now=%llu lost=%llu reason_changed=%llu\n",
+         n, L.accepted, L.attempts, L.unknown, L.started, L.closed, open, L.lost, L.changed);
+  u64 sa = 0, se = 0, sc = 0;
+  for (int r = 0; r < NRF; r++) {
+    sa += L.att[r];
+    se += L.ep[r];
+    sc += L.closed_r[r];
+    if (!L.att[r] && !L.ep[r] && !L.closed_r[r]) continue;
+    printf("P1R_%s_RF reason=%s attempts=%llu episodes=%llu closed=%llu dur_sum=%llu att_sum=%llu dur=", n, RFN[r], L.att[r], L.ep[r],
+           L.closed_r[r], L.dur_sum[r], L.att_sum[r]);
+    for (int b = 0; b < NDB; b++) printf(b ? ",%llu" : "%llu", L.dur[r][b]);
+    printf("\n");
+    const p1r_snap_t &S = L.snap[r];
+    if (!S.n) continue;
+    printf("P1R_%s_SNAP reason=%s n=%llu mshr_full=%llu mq_full=%llu set_all_reserved=%llu blocked=%llu tgt_merge_sum=%llu", n, RFN[r],
+           S.n, S.mshr_full, S.mq_full, S.set_allres, S.blocked, S.tgt_sum);
+    S.mshr.print("mshr_h");
+    S.mq.print("mq_h");
+    S.setres.print("setres_h");
+    printf("\n");
+  }
+  const p1r_laf_t &A = L.laf;
+  if (A.n)
+    printf("P1R_%s_LAF n=%llu reserved=%llu modified_block=%llu no_inst=%llu oldest_sum=%llu youngest_sum=%llu oldest_lh=%llu,%llu,%llu,%llu,%llu,%llu self=%llu same_cta=%llu diff_cta=%llu diff_sm=%llu host=%llu unattr=%llu\n",
+           n, A.n, A.reserved, A.modified_block, A.no_inst, A.oldest_sum, A.youngest_sum, A.lh[0], A.lh[1], A.lh[2], A.lh[3], A.lh[4],
+           A.lh[5], A.rel[R_SELF], A.rel[R_SAME_CTA], A.rel[R_DIFF_CTA], A.rel[R_DIFF_SM], A.rel[R_HOST], A.rel[R_UNATTR]);
+  printf("P1R_%s_CYC cycles=%llu mq_nonempty=%llu mq_full=%llu blocked=%llu mshr_full=%llu", n, L.cycles, L.mq_nonempty, L.mq_full,
+         L.blocked, L.mshr_full);
+  L.mq_cyc.print("mq_h");
+  L.mshr_cyc.print("mshr_h");
+  printf("\n");
+  printf("P1R_%s_CHECK attempts_ok=%d episodes_ok=%d closed_ok=%d unknown_reason=%llu%s\n", n, sa == L.attempts, se == L.started,
+         sc == L.closed, L.unknown, final_block ? " final=1" : "");
+}
+
 // 程式結束：仍存活的 instance 以 at_end 結束，印最後一段（uid=end），並印從未再配置的換出數
 struct p1final_t {
   ~p1final_t() {
@@ -442,6 +681,9 @@ struct p1final_t {
     print_lvl(0, true);
     print_lvl(1, true);
     print_net();
+    print_p1r(0, true);
+    print_p1r(1, true);
+    if (g_tr) fclose(g_tr);
     fflush(stdout);
   }
 };
@@ -652,6 +894,90 @@ void p1_kernel_end(const std::string &names, const std::string &uids, unsigned l
   print_lvl(0, false);
   print_lvl(1, false);
   print_net();
+  print_p1r(0, false);
+  print_p1r(1, false);
   fflush(stdout);
   clear_all();
+  g_rl[0].clear();
+  g_rl[1].clear();
+}
+
+// ===================== Phase I-c 對外介面 =====================
+void p1r_access(const std::string &name, tag_array *ta, mem_fetch *mf, bool rf, int rf_reason, const p1r_ctx_t &ctx,
+                unsigned long long time) {
+  p1r_cache_t *c = rcache(name, ta);
+  if (!c || !mf) return;
+  if (!g_tr_init) tr_open();
+  p1r_lvl_t &L = g_rl[c->lvl];
+  std::unordered_map<mem_fetch *, p1r_ep_t>::iterator it = c->open.find(mf);
+  u64 blk = mf->get_addr();
+  if (it != c->open.end() && it->second.blk != blk) {  // 同一個指標換成別的請求（不應發生）：舊事件作廢
+    L.lost++;
+    c->open.erase(it);
+    it = c->open.end();
+  }
+  if (!rf) {
+    L.accepted++;
+    if (it != c->open.end()) {
+      p1r_ep_t &e = it->second;
+      u64 d = time >= e.t0 ? time - e.t0 : 0;
+      L.closed++;
+      L.closed_r[e.r0]++;
+      L.dur_sum[e.r0] += d;
+      L.att_sum[e.r0] += e.att;
+      L.dur[e.r0][dbucket(d)]++;
+      if (e.traced) tr_row(*c, "accept", e, -1, mf, NULL, 0, time);
+      c->open.erase(it);
+    }
+    return;
+  }
+  L.attempts++;
+  if (rf_reason < 0 || rf_reason >= NRF) {
+    L.unknown++;
+    return;
+  }
+  L.att[rf_reason]++;
+  unsigned setres = 0;
+  if (it == c->open.end()) {
+    p1r_ep_t e;
+    e.t0 = time;
+    e.id = ++g_ep_serial;
+    e.blk = blk;
+    e.att = 1;
+    e.r0 = rf_reason;
+    e.changed = false;
+    e.traced = g_tr && (e.id % g_tr_every == 0);
+    L.started++;
+    L.ep[rf_reason]++;
+    rf_snapshot(*c, ta, rf_reason, mf, ctx, time, setres);
+    c->open[mf] = e;
+    if (e.traced) tr_row(*c, "rf", e, rf_reason, mf, &ctx, setres, time);
+  } else {
+    p1r_ep_t &e = it->second;
+    e.att++;
+    if (rf_reason != e.r0 && !e.changed) {
+      e.changed = true;
+      L.changed++;
+    }
+    if (e.traced) {
+      for (unsigned w = 0; w < ctx.assoc; w++)
+        if (ta->get_block(ctx.set * ctx.assoc + w)->is_reserved_line()) setres++;
+      tr_row(*c, "rf", e, rf_reason, mf, &ctx, setres, time);
+    }
+  }
+}
+
+void p1r_cycle(const std::string &name, tag_array *ta, unsigned mq, unsigned mq_cap, bool blocked, unsigned mshr_used,
+               unsigned mshr_cap) {
+  p1r_cache_t *c = rcache(name, ta);
+  if (!c) return;
+  c->blocked = blocked;
+  p1r_lvl_t &L = g_rl[c->lvl];
+  L.cycles++;
+  if (mq) L.mq_nonempty++;
+  if (mq >= mq_cap) L.mq_full++;
+  if (blocked) L.blocked++;
+  if (mshr_used >= mshr_cap) L.mshr_full++;
+  L.mq_cyc.add(mq);
+  L.mshr_cyc.add(mshr_used);
 }

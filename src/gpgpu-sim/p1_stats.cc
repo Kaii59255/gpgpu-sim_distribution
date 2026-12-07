@@ -1290,6 +1290,8 @@ void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now) {
   if (g_dtr && g_dtr_rows < g_dtr_max && (++g_dtr_seen % g_dtr_every) == 0) {
     g_dtr_rows++;
     p1who_t w = who_of(r->data);
+    // sector L2 送到 DRAM 的是 L2 另外建立的請求，身分在原始請求上
+    if (!w.ok && r->data && r->data->get_original_mf()) w = who_of(r->data->get_original_mf());
     fprintf(g_dtr, "%u,%u,%u,%u,%c,%d,%d,%d,%lld,%llu,%llu,%llu,%s\n", ch, r->bk, r->row, r->col, r->rw == WRITE ? 'W' : 'R',
             r->data ? (int)r->data->get_access_type() : -1, w.ok ? (int)w.sm : -1, w.ok ? (int)w.dyn : -1,
             w.ok ? (long long)w.cta : -1LL, r->p1_arr, r->p1_sch, (u64)now, DSTN[st]);

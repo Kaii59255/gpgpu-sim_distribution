@@ -149,6 +149,11 @@ class IQRouter : public Router {
   BufferMonitor * _bufferMonitor ;
   
 public:
+  // 計畫 2 Phase I-e（P1N，只讀）：input buffer、下游 buffer 狀態、output buffer 長度
+  const Buffer *P1NInputBuffer(int i) const { return _buf[i]; }
+  const BufferState *P1NNextBuf(int o) const { return _next_buf[o]; }
+  size_t P1NOutputQueue(int o) const { return _output_buffer[o].size(); }
+
 
   IQRouter( Configuration const & config,
 	    Module *parent, string const & name, int id,

@@ -77,6 +77,9 @@ void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active,
 void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now);  // 資料傳完
 void p1d_cycle(unsigned ch, unsigned pending, unsigned cap);  // 每個 DRAM cycle 的排程 queue 長度
 
+// ---- Phase I-e：router buffer（行首 P1N_；實作在 intersim2/interconnect_interface.cpp，規格見 plan2/PROGRESS.md 11.7）----
+void p1n_print(bool final_block);  // 印出這一段的 P1N_* 並清除
+
 // ---- 每個 kernel 結束（gpu-sim.cc 的 print_stats）----
 void p1_kernel_end(const std::string &names, const std::string &uids,
                    unsigned long long kernel_cycles);

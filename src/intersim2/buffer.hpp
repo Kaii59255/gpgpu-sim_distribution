@@ -48,6 +48,9 @@ class Buffer : public Module {
 #endif
 
 public:
+  // 計畫 2 Phase I-e（P1N，只讀）
+  inline const VC *P1NVC(int vc) const { return _vc[vc]; }
+
   
   Buffer( const Configuration& config, int outputs,
 	  Module *parent, const string& name );

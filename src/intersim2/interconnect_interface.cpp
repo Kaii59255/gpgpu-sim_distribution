@@ -45,6 +45,12 @@
 #include "intersim_config.hpp"
 #include "network.hpp"
 #include "trace.h"
+#include <set>
+#include "iq_router.hpp"
+#include "buffer.hpp"
+#include "buffer_state.hpp"
+#include "vc.hpp"
+#include "p1_stats.h"
 
 InterconnectInterface* InterconnectInterface::New(const char* const config_file)
 {
@@ -229,7 +235,9 @@ void* InterconnectInterface::Pop(unsigned deviceID)
 
 void InterconnectInterface::Advance()
 {
+  _P1NBefore();  // 計畫 2 Phase I-e：只讀記錄，不影響模擬
   _traffic_manager->_Step();
+  _P1NAfter();
 }
 
 bool InterconnectInterface::Busy() const
@@ -543,4 +551,236 @@ void InterconnectInterface::_BoundaryBufferItem::PushFlitData(void* data,bool is
   if (is_tail) {
     _packet_n++;
   }
+}
+
+// ===================== 計畫 2 Phase I-e：router buffer（P1N_*；研究倉庫 plan2/PROGRESS.md 11.7）=====================
+// 每個 ICNT cycle（Advance 一次）取樣。表 4.1 是 fly k=27 n=1：每個 subnet 一個 27×27 router，
+// input／output port i 接節點 i（use_map=0 時節點編號 = device 編號：前 _n_shader 個是 SM，其後是 L2）。
+// head flit 分類：step 前在 input buffer 最前面的 flit，step 後還在 = 沒前進，依序判斷：
+//   同一個 output 這個 cycle 有別的 input 送出 → 仲裁輸了；下游（ejection buffer）滿 → 沒有 credit；
+//   VC 還沒進 active → VC 分配；其他 → pipeline（分配延遲等）。
+// HOL：head 沒前進，而 buffer 裡後面有一個要去「這個 cycle 沒人用的另一個 output」的封包 head。
+namespace {
+typedef unsigned long long u64;
+struct p1n_hist_t {
+  std::vector<u64> h;
+  unsigned mx;
+  p1n_hist_t() : mx(0) {}
+  void add(unsigned v) {
+    if (v >= h.size()) h.resize(v + 1, 0);
+    h[v]++;
+    if (v > mx) mx = v;
+  }
+  void clear() {
+    h.clear();
+    mx = 0;
+  }
+  void print(const char *key) const {
+    printf(" %s=", key);
+    if (h.empty()) {
+      printf("-");
+      return;
+    }
+    for (size_t i = 0; i < h.size(); i++) printf(i ? ",%llu" : "%llu", h[i]);
+  }
+};
+struct p1n_grp_t {
+  u64 ports;
+  u64 in_full, in_empty;
+  p1n_hist_t in_h, out_h, inj_h, ej_h, bd_h;
+  u64 inj_nonempty, inj_full, inj_blocked, ej_nonempty, bd_full, dest_blocked;
+  u64 heads, fwd, arb, nocredit, vcalloc, pipe, hol;
+  u64 link_in, link_out;
+  void clear() {
+    in_full = in_empty = inj_nonempty = inj_full = inj_blocked = ej_nonempty = bd_full = dest_blocked = 0;
+    heads = fwd = arb = nocredit = vcalloc = pipe = hol = link_in = link_out = 0;
+    in_h.clear();
+    out_h.clear();
+    inj_h.clear();
+    ej_h.clear();
+    bd_h.clear();
+  }
+};
+// 統計放在 heap 上、程式結束也不釋放：程式結束段由 p1_stats.cc 的全域物件解構時呼叫 p1n_print，
+// 兩個檔案的全域物件解構順序不固定，放在全域變數可能已被解構
+struct p1n_all_t {
+  u64 cycles;
+  p1n_grp_t g[2][2];  // [subnet][0 = SM 端 port、1 = L2 端 port]
+  std::vector<std::vector<u64> > last_in, last_out;  // channel 累計 flit 數（上次輸出時）
+  p1n_all_t() : cycles(0) {
+    for (int s = 0; s < 2; ++s)
+      for (int k = 0; k < 2; ++k) g[s][k].clear();
+  }
+};
+p1n_all_t &P1N() {
+  static p1n_all_t *p = new p1n_all_t;
+  return *p;
+}
+InterconnectInterface *g_p1n_iface = NULL;
+u64 chan_flits(FlitChannel *c) {
+  u64 t = 0;
+  if (!c) return 0;
+  const vector<int> &a = c->GetActivity();
+  for (size_t k = 0; k < a.size(); k++) t += a[k];
+  return t;
+}
+}  // namespace
+
+void InterconnectInterface::_P1NBefore()
+{
+  g_p1n_iface = this;
+  int ns = _subnets < 2 ? _subnets : 2;
+  if ((int)_p1n_hid.size() < ns) {
+    _p1n_hid.resize(ns);
+    _p1n_hdest.resize(ns);
+  }
+  for (int s = 0; s < ns; ++s) {
+    const vector<Router *> &rs = _net[s]->GetRouters();
+    _p1n_hid[s].resize(rs.size());
+    _p1n_hdest[s].resize(rs.size());
+    for (size_t r = 0; r < rs.size(); ++r) {
+      IQRouter *ir = dynamic_cast<IQRouter *>(rs[r]);
+      int nin = rs[r]->NumInputs();
+      _p1n_hid[s][r].assign(nin, -1);
+      _p1n_hdest[s][r].assign(nin, -1);
+      if (!ir) continue;
+      for (int i = 0; i < nin; ++i) {
+        const Buffer *b = ir->P1NInputBuffer(i);
+        if (b->Empty(0)) continue;
+        Flit *f = b->FrontFlit(0);
+        _p1n_hid[s][r][i] = (long long)f->id;
+        _p1n_hdest[s][r][i] = f->dest;
+      }
+    }
+  }
+}
+
+void InterconnectInterface::_P1NAfter()
+{
+  int ns = _subnets < 2 ? _subnets : 2;
+  int cap = _icnt_config->GetInt("vc_buf_size");
+  unsigned nodes = _n_shader + _n_mem;
+  P1N().cycles++;
+  for (int s = 0; s < ns; ++s) {
+    std::vector<int> occ_in(nodes, 0);
+    const vector<Router *> &rs = _net[s]->GetRouters();
+    for (size_t r = 0; r < rs.size(); ++r) {
+      IQRouter *ir = dynamic_cast<IQRouter *>(rs[r]);
+      if (!ir) continue;
+      int nin = rs[r]->NumInputs(), nout = rs[r]->NumOutputs();
+      std::set<int> used;
+      std::vector<char> stalled(nin, 0);
+      for (int i = 0; i < nin; ++i) {
+        if (_p1n_hid[s][r][i] < 0) continue;
+        p1n_grp_t &G = P1N().g[s][(unsigned)i < _n_shader ? 0 : 1];
+        G.heads++;
+        const Buffer *b = ir->P1NInputBuffer(i);
+        if (b->Empty(0) || (long long)b->FrontFlit(0)->id != _p1n_hid[s][r][i]) {
+          G.fwd++;
+          used.insert((int)_p1n_hdest[s][r][i]);
+        } else {
+          stalled[i] = 1;
+        }
+      }
+      for (int i = 0; i < nin; ++i) {
+        p1n_grp_t &G = P1N().g[s][(unsigned)i < _n_shader ? 0 : 1];
+        const Buffer *b = ir->P1NInputBuffer(i);
+        int occ = b->GetOccupancy();
+        G.in_h.add(occ);
+        if (occ >= cap) G.in_full++;
+        if (!occ) G.in_empty++;
+        if ((unsigned)i < nodes) occ_in[i] = occ;
+        if (!stalled[i]) continue;
+        Flit *f = b->FrontFlit(0);
+        int out = f->dest;
+        if (used.count(out))
+          G.arb++;
+        else if (out >= 0 && out < nout && ir->P1NNextBuf(out)->IsFullFor(0))
+          G.nocredit++;
+        else if (b->GetState(0) != VC::active)
+          G.vcalloc++;
+        else
+          G.pipe++;
+        const deque<Flit *> &q = b->P1NVC(0)->P1NContents();
+        for (size_t k = 1; k < q.size(); ++k) {
+          Flit *x = q[k];
+          if (x->head && x->dest != out && !used.count(x->dest)) {
+            G.hol++;
+            break;
+          }
+        }
+      }
+      for (int o = 0; o < nout; ++o) P1N().g[s][(unsigned)o < _n_shader ? 0 : 1].out_h.add((unsigned)ir->P1NOutputQueue(o));
+    }
+    for (unsigned n = 0; n < nodes; ++n) {
+      p1n_grp_t &G = P1N().g[s][n < _n_shader ? 0 : 1];
+      unsigned inj = _traffic_manager->_input_queue[s][n][0].size();
+      G.inj_h.add(inj);
+      if (inj) G.inj_nonempty++;
+      if (inj >= _input_buffer_capacity) G.inj_full++;
+      if (inj && occ_in[n] >= cap) G.inj_blocked++;
+      unsigned ej = _ejection_buffer[s][n][0].size(), bd = _boundary_buffer[s][n][0].Size();
+      G.ej_h.add(ej);
+      G.bd_h.add(bd);
+      if (ej) G.ej_nonempty++;
+      if (bd >= _boundary_buffer_capacity) G.bd_full++;
+      if (ej && bd >= _boundary_buffer_capacity) G.dest_blocked++;
+    }
+  }
+}
+
+void InterconnectInterface::P1NPrint(bool final_block)
+{
+  int ns = _subnets < 2 ? _subnets : 2;
+  unsigned nodes = _n_shader + _n_mem;
+  if ((int)P1N().last_in.size() < ns) {
+    P1N().last_in.resize(ns);
+    P1N().last_out.resize(ns);
+  }
+  for (int s = 0; s < ns; ++s) {
+    P1N().last_in[s].resize(nodes, 0);
+    P1N().last_out[s].resize(nodes, 0);
+    for (unsigned n = 0; n < nodes; ++n) {
+      int g = n < _n_shader ? 0 : 1;
+      u64 a = chan_flits(n < _net[s]->GetInject().size() ? _net[s]->GetInject(n) : NULL);
+      u64 b = chan_flits(n < _net[s]->GetEject().size() ? _net[s]->GetEject(n) : NULL);
+      P1N().g[s][g].link_in += a - P1N().last_in[s][n];
+      P1N().g[s][g].link_out += b - P1N().last_out[s][n];
+      P1N().last_in[s][n] = a;
+      P1N().last_out[s][n] = b;
+    }
+  }
+  int cap = _icnt_config->GetInt("vc_buf_size");
+  static const char *SN[2] = {"req", "reply"}, *GN[2] = {"sm", "mem"};
+  printf("P1N_CYC cycles=%llu nodes_sm=%u nodes_mem=%u vc_buf=%d inj_cap=%u ej_cap=%u bd_cap=%u\n", P1N().cycles, _n_shader, _n_mem,
+         cap, _input_buffer_capacity, _ejection_buffer_capacity, _boundary_buffer_capacity);
+  bool ok = true;
+  for (int s = 0; s < ns; ++s)
+    for (int g = 0; g < 2; ++g) {
+      p1n_grp_t &G = P1N().g[s][g];
+      printf("P1N_IN subnet=%s group=%s full=%llu empty=%llu max=%u", SN[s], GN[g], G.in_full, G.in_empty, G.in_h.mx);
+      G.in_h.print("h");
+      printf("\nP1N_OUT subnet=%s group=%s max=%u", SN[s], GN[g], G.out_h.mx);
+      G.out_h.print("h");
+      printf("\nP1N_INJ subnet=%s group=%s nonempty=%llu full=%llu blocked=%llu max=%u", SN[s], GN[g], G.inj_nonempty, G.inj_full,
+             G.inj_blocked, G.inj_h.mx);
+      G.inj_h.print("h");
+      printf("\nP1N_EJ subnet=%s group=%s ej_nonempty=%llu bd_full=%llu dest_blocked=%llu ej_max=%u bd_max=%u", SN[s], GN[g],
+             G.ej_nonempty, G.bd_full, G.dest_blocked, G.ej_h.mx, G.bd_h.mx);
+      G.ej_h.print("ej_h");
+      G.bd_h.print("bd_h");
+      printf("\nP1N_HEAD subnet=%s group=%s heads=%llu forwarded=%llu arb_loss=%llu no_credit=%llu vc_alloc=%llu pipeline=%llu hol=%llu\n",
+             SN[s], GN[g], G.heads, G.fwd, G.arb, G.nocredit, G.vcalloc, G.pipe, G.hol);
+      printf("P1N_LINK subnet=%s group=%s inject_flits=%llu eject_flits=%llu\n", SN[s], GN[g], G.link_in, G.link_out);
+      ok = ok && (G.fwd + G.arb + G.nocredit + G.vcalloc + G.pipe == G.heads) && G.in_h.mx <= (unsigned)cap;
+    }
+  printf("P1N_CHECK heads_ok=%d%s\n", ok ? 1 : 0, final_block ? " final=1" : "");
+  P1N().cycles = 0;
+  for (int s = 0; s < 2; ++s)
+    for (int g = 0; g < 2; ++g) P1N().g[s][g].clear();
+}
+
+void p1n_print(bool final_block)
+{
+  if (g_p1n_iface) g_p1n_iface->P1NPrint(final_block);
 }

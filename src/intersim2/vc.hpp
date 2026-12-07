@@ -37,6 +37,8 @@
 
 class VC : public Module {
 public:
+  // 計畫 2 Phase I-e（P1N，只讀）：buffer 內的 flit（第 0 個是 head）
+  const deque<Flit *> &P1NContents() const { return _buffer; }
   enum eVCState { state_min = 0, idle = state_min, routing, vc_alloc, active, 
 		  state_max = active };
   struct state_info_t {

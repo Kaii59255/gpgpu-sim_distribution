@@ -101,6 +101,13 @@ protected:
   unsigned int _boundary_buffer_capacity;
   // size: [subnets][nodes][vcs]
   vector<vector<vector<_EjectionBufferItem> > > _ejection_buffer;
+  // 計畫 2 Phase I-e（P1N）：step 前每個 router input 的 head flit（id、目的地；沒有 = -1）
+  vector<vector<vector<long long> > > _p1n_hid, _p1n_hdest;
+  void _P1NBefore();
+  void _P1NAfter();
+ public:
+  void P1NPrint(bool final_block);
+ protected:
   // size:[subnets][nodes]
   vector<vector<queue<Flit* > > > _ejected_flit_queue;
   

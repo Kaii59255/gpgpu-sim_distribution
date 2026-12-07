@@ -885,6 +885,7 @@ struct p1final_t {
     print_p1r(1, true);
     p1d_flush();
     print_p1d(true);
+    p1n_print(true);
     if (g_tr) fclose(g_tr);
     if (g_dtr) fclose(g_dtr);
     fflush(stdout);
@@ -1101,6 +1102,7 @@ void p1_kernel_end(const std::string &names, const std::string &uids, unsigned l
   print_p1r(1, false);
   p1d_flush();
   print_p1d(false);
+  p1n_print(false);
   fflush(stdout);
   clear_all();
   g_rl[0].clear();

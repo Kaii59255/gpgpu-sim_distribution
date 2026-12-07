@@ -68,6 +68,9 @@ class dram_req_t {
   unsigned int insertion_time;
   class mem_fetch *data;
   class gpgpu_sim *m_gpu;
+  // 計畫 2 Phase I-d（p1_stats.h）：到達、被排程挑中的 core cycle 與 row 狀態（只記錄、不影響模擬）
+  unsigned long long p1_arr, p1_sch;
+  int p1_st;
 };
 
 struct bankgrp_t {

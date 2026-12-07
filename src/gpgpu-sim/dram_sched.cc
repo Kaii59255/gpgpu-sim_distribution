@@ -31,6 +31,7 @@
 #include "gpu-misc.h"
 #include "gpu-sim.h"
 #include "mem_latency_stat.h"
+#include "p1_stats.h"
 
 frfcfs_scheduler::frfcfs_scheduler(const memory_config *config, dram_t *dm,
                                    memory_stats_t *stats) {
@@ -237,6 +238,9 @@ void dram_t::scheduler_frfcfs() {
         req->data->set_status(IN_PARTITION_MC_BANK_ARB_QUEUE,
                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
         prio = (prio + 1) % m_config->nbk;
+        p1d_sched(id, m_config->nbk, req, bk[b]->state == BANK_ACTIVE,
+                  bk[b]->curr_row,
+                  m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);  // Phase I-d
         bk[b]->mrq = req;
         if (m_config->gpgpu_memlatency_stat) {
           mrq_latency = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle -

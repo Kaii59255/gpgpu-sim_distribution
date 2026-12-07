@@ -38,6 +38,7 @@
 #include "l2cache.h"
 #include "mem_fetch.h"
 #include "mem_latency_stat.h"
+#include "p1_stats.h"
 
 #ifdef DRAM_VERIFY
 int PRINT_CYCLE = 0;
@@ -201,6 +202,8 @@ dram_req_t::dram_req_t(class mem_fetch *mf, unsigned banks,
   dqbytes = 0;
   data = mf;
   m_gpu = gpu;
+  p1_arr = p1_sch = 0;
+  p1_st = -1;
 
   const addrdec_t &tlx = mf->get_tlx_addr();
 
@@ -255,6 +258,8 @@ void dram_t::push(class mem_fetch *data) {
   data->set_status(IN_PARTITION_MC_INTERFACE_QUEUE,
                    m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
   mrqq->push(mrq);
+  p1d_arrive(id, m_config->nbk, mrq,
+             m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);  // Phase I-d
 
   // stats...
   n_req += 1;
@@ -277,7 +282,12 @@ void dram_t::scheduler_fifo() {
         IN_PARTITION_MC_BANK_ARB_QUEUE,
         m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
     bkn = head_mrqq->bk;
-    if (!bk[bkn]->mrq) bk[bkn]->mrq = mrqq->pop();
+    if (!bk[bkn]->mrq) {
+      bk[bkn]->mrq = mrqq->pop();
+      p1d_sched(id, m_config->nbk, bk[bkn]->mrq, bk[bkn]->state == BANK_ACTIVE,
+                bk[bkn]->curr_row,
+                m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);  // Phase I-d
+    }
   }
 }
 
@@ -298,6 +308,8 @@ void dram_t::cycle() {
       cmd->dqbytes += m_config->dram_atom_size;
 
       if (cmd->dqbytes >= cmd->nbytes) {
+        p1d_done(id, cmd,
+                 m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);  // Phase I-d
         mem_fetch *data = cmd->data;
         data->set_status(IN_PARTITION_MC_RETURNQ,
                          m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
@@ -338,6 +350,7 @@ void dram_t::cycle() {
     }
     ave_mrqs += nreqs;
     ave_mrqs_partial += nreqs;
+    p1d_cycle(id, nreqs, m_config->gpgpu_frfcfs_dram_sched_queue_size);  // Phase I-d
   } else {
     if (mrqq->get_length() > max_mrqs) {
       max_mrqs = mrqq->get_length();

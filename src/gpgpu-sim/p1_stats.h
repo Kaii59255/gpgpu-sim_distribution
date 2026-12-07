@@ -9,6 +9,7 @@
 
 class mem_fetch;
 class tag_array;
+class dram_req_t;
 
 // ---- warp／CTA 身分（shader.cc 的 init_warps 呼叫）----
 unsigned long long p1_new_cta();  // 每次有 CTA 發到 SM 時取一個全域唯一的序號
@@ -66,6 +67,15 @@ void p1r_access(const std::string &name, tag_array *ta, mem_fetch *mf, bool rf,
 void p1r_cycle(const std::string &name, tag_array *ta, unsigned mq,
                unsigned mq_cap, bool blocked, unsigned mshr_used,
                unsigned mshr_cap);
+
+// ---- Phase I-d：DRAM trace（行首 P1D_；規格見研究倉庫 plan2/PROGRESS.md 11.5）----
+// 時間一律用 core cycle。ch = DRAM channel（dram_t::id），nbk = 每個 channel 的 bank 數
+void p1d_arrive(unsigned ch, unsigned nbk, dram_req_t *r, unsigned long long now);  // dram_t::push
+// 排程挑中（交給 bank）：active/cur_row = 當下 bank 的 row 狀態
+void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active,
+               unsigned cur_row, unsigned long long now);
+void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now);  // 資料傳完
+void p1d_cycle(unsigned ch, unsigned pending, unsigned cap);  // 每個 DRAM cycle 的排程 queue 長度
 
 // ---- 每個 kernel 結束（gpu-sim.cc 的 print_stats）----
 void p1_kernel_end(const std::string &names, const std::string &uids,

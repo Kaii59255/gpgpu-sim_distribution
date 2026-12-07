@@ -3,12 +3,14 @@
 #include "p1_stats.h"
 
 #include <bitset>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
 
+#include "dram.h"
 #include "gpu-cache.h"
 #include "mem_fetch.h"
 
@@ -669,6 +671,204 @@ void print_p1r(int l, bool final_block) {
          sc == L.closed, L.unknown, final_block ? " final=1" : "");
 }
 
+
+// ===================== Phase I-d：DRAM trace（P1D_*；plan2/PROGRESS.md 11.5）=====================
+// 時間一律用 core cycle。row 狀態在被排程挑中當下依 bank 的實際狀態分類：hit（開著同一個 row）、
+// conflict（開著別的 row）、miss（沒有開著的 row）。
+enum { D_HIT = 0, D_CONF, D_MISS, N_DST };
+const char *DSTN[N_DST] = {"hit", "conflict", "miss"};
+const int NLB = 24;  // log2 bucket：0、1、2-3、4-7、…、>= 2^22
+inline int l2b(u64 v) {
+  int b = 0;
+  while (v && b < NLB - 1) {
+    v >>= 1;
+    b++;
+  }
+  return b;
+}
+struct p1lh_t {
+  u64 h[NLB];
+  void clear() { memset(h, 0, sizeof(h)); }
+  void add(u64 v, u64 n = 1) { h[l2b(v)] += n; }
+  void print(const char *key) const {
+    int last = -1;
+    for (int i = 0; i < NLB; i++)
+      if (h[i]) last = i;
+    printf(" %s=", key);
+    if (last < 0) {
+      printf("-");
+      return;
+    }
+    for (int i = 0; i <= last; i++) printf(i ? ",%llu" : "%llu", h[i]);
+  }
+};
+const int NLW = 5;
+const unsigned LW[NLW] = {1, 8, 16, 32, 64};  // ideal lookahead 的 window
+const int NBW = 3;
+const u64 BW[NBW] = {100, 500, 1000};  // burstiness 的時間區間
+struct p1d_look_t {
+  std::deque<unsigned> q;
+  long long open;
+  p1d_look_t() : open(-1) {}
+};
+struct p1d_bank_t {
+  long long arr_row, srv_row;
+  u64 arr_run, srv_run, seq;
+  std::unordered_map<unsigned, std::pair<u64, u64> > last;  // row → (上次到達時間, 到達序號)
+  p1d_look_t look[NLW];
+  p1d_bank_t() : arr_row(-1), srv_row(-1), arr_run(0), srv_run(0), seq(0) {}
+};
+struct p1d_ch_t {
+  std::vector<p1d_bank_t> bk;
+  u64 bw_idx[NBW], bw_cnt[NBW];
+  bool bw_on[NBW];
+  p1d_ch_t() {
+    memset(bw_idx, 0, sizeof(bw_idx));
+    memset(bw_cnt, 0, sizeof(bw_cnt));
+    memset(bw_on, 0, sizeof(bw_on));
+  }
+};
+std::vector<p1d_ch_t> g_dch;
+struct p1d_seg_t {
+  u64 arrived, scheduled, done, rd, wr, wb, st[2][N_DST];
+  u64 lat_n[N_DST], q_sum[N_DST], s_sum[N_DST];
+  p1lh_t tot_h[N_DST];
+  u64 bw_n[NBW], bw_sum[NBW], bw_sumsq[NBW], bw_max[NBW], bw_zero[NBW];
+  p1lh_t bw_h[NBW], run_arr, run_srv, reuse_t, reuse_d;
+  u64 first_touch, look_n[NLW], look_hits[NLW];
+  std::vector<std::vector<u64> > bank_n;
+  u64 q_cycles, q_full;
+  std::vector<u64> q_h;
+  void clear() {
+    arrived = scheduled = done = rd = wr = wb = first_touch = q_cycles = q_full = 0;
+    memset(st, 0, sizeof(st));
+    memset(lat_n, 0, sizeof(lat_n));
+    memset(q_sum, 0, sizeof(q_sum));
+    memset(s_sum, 0, sizeof(s_sum));
+    for (int k = 0; k < N_DST; k++) tot_h[k].clear();
+    memset(bw_n, 0, sizeof(bw_n));
+    memset(bw_sum, 0, sizeof(bw_sum));
+    memset(bw_sumsq, 0, sizeof(bw_sumsq));
+    memset(bw_max, 0, sizeof(bw_max));
+    memset(bw_zero, 0, sizeof(bw_zero));
+    for (int k = 0; k < NBW; k++) bw_h[k].clear();
+    run_arr.clear();
+    run_srv.clear();
+    reuse_t.clear();
+    reuse_d.clear();
+    memset(look_n, 0, sizeof(look_n));
+    memset(look_hits, 0, sizeof(look_hits));
+    bank_n.clear();
+    q_h.clear();
+  }
+  p1d_seg_t() { clear(); }
+};
+p1d_seg_t g_dseg;
+FILE *g_dtr = NULL;
+bool g_dtr_init = false;
+u64 g_dtr_every = 1, g_dtr_max = 500000, g_dtr_rows = 0, g_dtr_seen = 0;
+
+p1d_bank_t &dbank(unsigned ch, unsigned nbk, unsigned b) {
+  if (ch >= g_dch.size()) g_dch.resize(ch + 1);
+  p1d_ch_t &c = g_dch[ch];
+  if (c.bk.size() < nbk) c.bk.resize(nbk);
+  if (g_dseg.bank_n.size() <= ch) g_dseg.bank_n.resize(ch + 1);
+  if (g_dseg.bank_n[ch].size() < nbk) g_dseg.bank_n[ch].resize(nbk, 0);
+  return c.bk[b];
+}
+void bw_close(int k, u64 cnt) {
+  p1d_seg_t &S = g_dseg;
+  S.bw_n[k]++;
+  S.bw_sum[k] += cnt;
+  S.bw_sumsq[k] += cnt * cnt;
+  if (cnt > S.bw_max[k]) S.bw_max[k] = cnt;
+  if (!cnt) S.bw_zero[k]++;
+  S.bw_h[k].add(cnt);
+}
+void look_step(p1d_look_t &L, int k) {
+  size_t pick = 0;
+  bool hit = false;
+  for (size_t i = 0; i < L.q.size(); i++)
+    if ((long long)L.q[i] == L.open) {
+      pick = i;
+      hit = true;
+      break;
+    }
+  L.open = L.q[pick];
+  L.q.erase(L.q.begin() + pick);
+  g_dseg.look_n[k]++;
+  if (hit) g_dseg.look_hits[k]++;
+}
+// 每段（kernel）結束：把還在進行的 window、連續長度、lookahead 結算
+void p1d_flush() {
+  for (size_t ch = 0; ch < g_dch.size(); ch++) {
+    p1d_ch_t &c = g_dch[ch];
+    for (int k = 0; k < NBW; k++)
+      if (c.bw_on[k]) {
+        bw_close(k, c.bw_cnt[k]);
+        c.bw_on[k] = false;
+      }
+    for (size_t b = 0; b < c.bk.size(); b++) {
+      p1d_bank_t &B = c.bk[b];
+      if (B.arr_run) g_dseg.run_arr.add(B.arr_run);
+      if (B.srv_run) g_dseg.run_srv.add(B.srv_run);
+      B.arr_run = B.srv_run = 0;
+      B.arr_row = B.srv_row = -1;
+      for (int k = 0; k < NLW; k++)
+        while (!B.look[k].q.empty()) look_step(B.look[k], k);
+    }
+  }
+}
+void print_p1d(bool final_block) {
+  p1d_seg_t &S = g_dseg;
+  printf("P1D_REQ arrived=%llu scheduled=%llu done=%llu read=%llu write=%llu writeback=%llu\n", S.arrived, S.scheduled, S.done,
+         S.rd, S.wr, S.wb);
+  for (int w = 0; w < 2; w++)
+    printf("P1D_ROW rw=%s hit=%llu conflict=%llu miss=%llu\n", w ? "write" : "read", S.st[w][D_HIT], S.st[w][D_CONF],
+           S.st[w][D_MISS]);
+  for (int k = 0; k < N_DST; k++) {
+    if (!S.lat_n[k]) continue;
+    printf("P1D_LAT status=%s n=%llu queue_sum=%llu service_sum=%llu", DSTN[k], S.lat_n[k], S.q_sum[k], S.s_sum[k]);
+    S.tot_h[k].print("total_h");
+    printf("\n");
+  }
+  for (int k = 0; k < NBW; k++) {
+    if (!S.bw_n[k]) continue;
+    printf("P1D_BURST w=%llu windows=%llu sum=%llu sumsq=%llu max=%llu zero=%llu", BW[k], S.bw_n[k], S.bw_sum[k], S.bw_sumsq[k],
+           S.bw_max[k], S.bw_zero[k]);
+    S.bw_h[k].print("h");
+    printf("\n");
+  }
+  printf("P1D_RUN order=arrival");
+  S.run_arr.print("h");
+  printf("\nP1D_RUN order=service");
+  S.run_srv.print("h");
+  printf("\nP1D_REUSE first=%llu", S.first_touch);
+  S.reuse_t.print("time_h");
+  S.reuse_d.print("dist_h");
+  printf("\n");
+  for (int k = 0; k < NLW; k++) printf("P1D_LOOK w=%u n=%llu hits=%llu\n", LW[k], S.look_n[k], S.look_hits[k]);
+  for (size_t ch = 0; ch < S.bank_n.size(); ch++) {
+    u64 t = 0;
+    for (size_t b = 0; b < S.bank_n[ch].size(); b++) t += S.bank_n[ch][b];
+    if (!t) continue;
+    printf("P1D_BANK ch=%u n=", (unsigned)ch);
+    for (size_t b = 0; b < S.bank_n[ch].size(); b++) printf(b ? ",%llu" : "%llu", S.bank_n[ch][b]);
+    printf("\n");
+  }
+  printf("P1D_QUEUE cycles=%llu full=%llu", S.q_cycles, S.q_full);
+  printf(" h=");
+  if (S.q_h.empty()) printf("-");
+  for (size_t i = 0; i < S.q_h.size(); i++) printf(i ? ",%llu" : "%llu", S.q_h[i]);
+  printf("\n");
+  u64 sst = 0;
+  for (int w = 0; w < 2; w++)
+    for (int k = 0; k < N_DST; k++) sst += S.st[w][k];
+  bool look_ok = true;
+  for (int k = 0; k < NLW; k++) look_ok = look_ok && S.look_n[k] == S.arrived;
+  printf("P1D_CHECK status_ok=%d look_ok=%d%s\n", sst == S.scheduled, look_ok, final_block ? " final=1" : "");
+}
+
 // 程式結束：仍存活的 instance 以 at_end 結束，印最後一段（uid=end），並印從未再配置的換出數
 struct p1final_t {
   ~p1final_t() {
@@ -683,7 +883,10 @@ struct p1final_t {
     print_net();
     print_p1r(0, true);
     print_p1r(1, true);
+    p1d_flush();
+    print_p1d(true);
     if (g_tr) fclose(g_tr);
+    if (g_dtr) fclose(g_dtr);
     fflush(stdout);
   }
 };
@@ -896,10 +1099,13 @@ void p1_kernel_end(const std::string &names, const std::string &uids, unsigned l
   print_net();
   print_p1r(0, false);
   print_p1r(1, false);
+  p1d_flush();
+  print_p1d(false);
   fflush(stdout);
   clear_all();
   g_rl[0].clear();
   g_rl[1].clear();
+  g_dseg.clear();
 }
 
 // ===================== Phase I-c 對外介面 =====================
@@ -982,4 +1188,118 @@ void p1r_cycle(const std::string &name, tag_array *ta, unsigned mq, unsigned mq_
   if (mshr_used >= mshr_cap) L.mshr_full++;
   L.mq_cyc.add(mq);
   L.mshr_cyc.add(mshr_used);
+}
+
+// ===================== Phase I-d 對外介面 =====================
+void p1d_arrive(unsigned ch, unsigned nbk, dram_req_t *r, unsigned long long now) {
+  if (!r) return;
+  if (!g_dtr_init) {
+    g_dtr_init = true;
+    const char *f = getenv("P1D_TRACE");
+    if (f && *f && (g_dtr = fopen(f, "w"))) {
+      const char *e = getenv("P1D_TRACE_EVERY");
+      const char *m = getenv("P1D_TRACE_MAX");
+      if (e && atoll(e) > 0) g_dtr_every = atoll(e);
+      if (m && atoll(m) > 0) g_dtr_max = atoll(m);
+      fprintf(g_dtr, "ch,bank,row,col,rw,access_type,sid,warp,cta,arrive,sched,done,status\n");
+    }
+  }
+  r->p1_arr = now;
+  p1d_seg_t &S = g_dseg;
+  S.arrived++;
+  if (r->rw == WRITE) {
+    if (r->data && r->data->get_access_type() == L2_WRBK_ACC)
+      S.wb++;
+    else
+      S.wr++;
+  } else {
+    S.rd++;
+  }
+  p1d_bank_t &B = dbank(ch, nbk, r->bk);
+  S.bank_n[ch][r->bk]++;
+  p1d_ch_t &C = g_dch[ch];
+  for (int k = 0; k < NBW; k++) {
+    u64 idx = now / BW[k];
+    if (!C.bw_on[k]) {
+      C.bw_on[k] = true;
+      C.bw_idx[k] = idx;
+      C.bw_cnt[k] = 1;
+    } else if (idx == C.bw_idx[k]) {
+      C.bw_cnt[k]++;
+    } else {
+      bw_close(k, C.bw_cnt[k]);
+      u64 gap = idx > C.bw_idx[k] + 1 ? idx - C.bw_idx[k] - 1 : 0;  // 中間沒有請求的區間
+      S.bw_n[k] += gap;
+      S.bw_zero[k] += gap;
+      S.bw_h[k].h[0] += gap;
+      C.bw_idx[k] = idx;
+      C.bw_cnt[k] = 1;
+    }
+  }
+  if ((long long)r->row == B.arr_row) {
+    B.arr_run++;
+  } else {
+    if (B.arr_run) S.run_arr.add(B.arr_run);
+    B.arr_row = r->row;
+    B.arr_run = 1;
+  }
+  B.seq++;
+  std::unordered_map<unsigned, std::pair<u64, u64> >::iterator it = B.last.find(r->row);
+  if (it == B.last.end()) {
+    S.first_touch++;
+    B.last[r->row] = std::make_pair((u64)now, B.seq);
+  } else {
+    S.reuse_t.add(now >= it->second.first ? now - it->second.first : 0);
+    S.reuse_d.add(B.seq - it->second.second - 1);
+    it->second = std::make_pair((u64)now, B.seq);
+  }
+  for (int k = 0; k < NLW; k++) {
+    B.look[k].q.push_back(r->row);
+    while (B.look[k].q.size() >= LW[k]) look_step(B.look[k], k);
+  }
+}
+
+void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active, unsigned cur_row, unsigned long long now) {
+  if (!r) return;
+  int st = active ? (cur_row == r->row ? D_HIT : D_CONF) : D_MISS;
+  r->p1_sch = now;
+  r->p1_st = st;
+  p1d_seg_t &S = g_dseg;
+  S.scheduled++;
+  S.st[r->rw == WRITE ? 1 : 0][st]++;
+  p1d_bank_t &B = dbank(ch, nbk, r->bk);
+  if ((long long)r->row == B.srv_row) {
+    B.srv_run++;
+  } else {
+    if (B.srv_run) S.run_srv.add(B.srv_run);
+    B.srv_row = r->row;
+    B.srv_run = 1;
+  }
+}
+
+void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now) {
+  if (!r) return;
+  p1d_seg_t &S = g_dseg;
+  S.done++;
+  if (r->p1_st < 0) return;
+  int st = r->p1_st;
+  S.lat_n[st]++;
+  S.q_sum[st] += r->p1_sch >= r->p1_arr ? r->p1_sch - r->p1_arr : 0;
+  S.s_sum[st] += now >= r->p1_sch ? now - r->p1_sch : 0;
+  S.tot_h[st].add(now >= r->p1_arr ? now - r->p1_arr : 0);
+  if (g_dtr && g_dtr_rows < g_dtr_max && (++g_dtr_seen % g_dtr_every) == 0) {
+    g_dtr_rows++;
+    p1who_t w = who_of(r->data);
+    fprintf(g_dtr, "%u,%u,%u,%u,%c,%d,%d,%d,%lld,%llu,%llu,%llu,%s\n", ch, r->bk, r->row, r->col, r->rw == WRITE ? 'W' : 'R',
+            r->data ? (int)r->data->get_access_type() : -1, w.ok ? (int)w.sm : -1, w.ok ? (int)w.dyn : -1,
+            w.ok ? (long long)w.cta : -1LL, r->p1_arr, r->p1_sch, (u64)now, DSTN[st]);
+  }
+}
+
+void p1d_cycle(unsigned ch, unsigned pending, unsigned cap) {
+  p1d_seg_t &S = g_dseg;
+  S.q_cycles++;
+  if (cap && pending >= cap) S.q_full++;
+  if (pending >= S.q_h.size()) S.q_h.resize(pending + 1, 0);
+  S.q_h[pending]++;
 }

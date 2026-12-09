@@ -77,6 +77,13 @@ void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active,
 void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now);  // 資料傳完
 void p1d_cycle(unsigned ch, unsigned pending, unsigned cap);  // 每個 DRAM cycle 的排程 queue 長度
 
+// ---- Phase I-f：DRAM 排程狀態（行首 P1DS；規格見研究倉庫 plan2/PROGRESS.md 11.10 做法二）----
+// dram_t::cycle 排程後每個 DRAM cycle 呼叫：fifo = FCFS；q = queue 裡的請求數；busy = 有 mrq 的 bank 數；
+// disp = 這個 cycle 派出的請求數（排程後 − 排程前忙的 bank 數，正常是 0 或 1）；
+// ready_idle = 閒著、queue 裡有請求要去它的 bank 數；full = dram_t::full(false)
+void p1ds_cycle(unsigned ch, unsigned nbk, bool fifo, unsigned q, unsigned busy,
+                int disp, unsigned ready_idle, bool full);
+
 // ---- Phase I-e：router buffer（行首 P1N_；實作在 intersim2/interconnect_interface.cpp，規格見 plan2/PROGRESS.md 11.7）----
 void p1n_print(bool final_block);  // 印出這一段的 P1N_* 並清除
 

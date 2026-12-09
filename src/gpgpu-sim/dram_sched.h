@@ -48,6 +48,8 @@ class frfcfs_scheduler {
   void print(FILE *fp);
   unsigned num_pending() const { return m_num_pending; }
   unsigned num_write_pending() const { return m_num_write_pending; }
+  // 計畫 2 Phase I-f：這個 bank 的 queue 裡有沒有請求（唯讀）
+  bool bank_has_req(unsigned bank) const;
 
  private:
   const memory_config *m_config;

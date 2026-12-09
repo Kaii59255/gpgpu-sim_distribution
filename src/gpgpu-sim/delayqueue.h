@@ -119,6 +119,16 @@ class fifo_pipeline {
     }
   }
 
+  // 計畫 2 Phase I-f：唯讀取第 i 個元素（0 = 頭），超出長度回 NULL
+  T* at(unsigned i) const {
+    fifo_data<T>* p = m_head;
+    while (p && i) {
+      p = p->m_next;
+      i--;
+    }
+    return p ? p->m_data : NULL;
+  }
+
   void set_min_length(unsigned int new_min_len) {
     if (new_min_len == m_min_len) return;
 

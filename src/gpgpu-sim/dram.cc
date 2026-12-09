@@ -332,6 +332,11 @@ void dram_t::cycle() {
   /* check if the upcoming request is on an idle bank */
   /* Should we modify this so that multiple requests are checked? */
 
+  // Phase I-f：排程前忙的 bank 數（排程後減掉它 = 這個 cycle 派出的請求數）
+  unsigned p1ds_busy0 = 0;
+  for (unsigned i = 0; i < m_config->nbk; i++)
+    if (bk[i]->mrq) p1ds_busy0++;
+
   switch (m_config->scheduler_type) {
     case DRAM_FIFO:
       scheduler_fifo();
@@ -357,6 +362,7 @@ void dram_t::cycle() {
     }
     ave_mrqs += mrqq->get_length();
     ave_mrqs_partial += mrqq->get_length();
+    p1d_cycle(id, mrqq->get_length(), mrqq->get_max_len());  // Phase I-f：FCFS 也記 queue 占用
   }
 
   unsigned k = m_config->nbk;
@@ -370,6 +376,30 @@ void dram_t::cycle() {
   }
   banks_1time += memory_pending;
   if (memory_pending > 0) banks_acess_total++;
+
+  // Phase I-f：排程後的狀態（與上面 GPGPU-Sim 的 BLP 同一個時間點；只讀）
+  {
+    bool fifo = m_config->scheduler_type != DRAM_FRFCFS;
+    unsigned q = fifo ? mrqq->get_length()
+                      : m_frfcfs_scheduler->num_pending() +
+                            m_frfcfs_scheduler->num_write_pending();
+    unsigned ready_idle = 0;  // 閒著、queue 裡有請求要去它的 bank 數
+    for (unsigned b = 0; b < m_config->nbk; b++) {
+      if (bk[b]->mrq) continue;
+      bool has = false;
+      if (fifo) {
+        for (unsigned k = 0; k < q && !has; k++) {
+          dram_req_t *r = mrqq->at(k);
+          has = r && r->bk == b;
+        }
+      } else {
+        has = m_frfcfs_scheduler->bank_has_req(b);
+      }
+      if (has) ready_idle++;
+    }
+    p1ds_cycle(id, m_config->nbk, fifo, q, memory_pending,
+               (int)memory_pending - (int)p1ds_busy0, ready_idle, full(false));
+  }
 
   unsigned int memory_pending_rw = 0;
   unsigned read_blp_rw = 0;

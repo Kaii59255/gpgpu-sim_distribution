@@ -739,8 +739,18 @@ struct p1d_seg_t {
   std::vector<std::vector<u64> > bank_n;
   u64 q_cycles, q_full;
   std::vector<u64> q_h;
+  // Phase I-f（P1DS）：6 個 channel 加總；ds_busy_sum／ds_busy_cyc 依 channel 分開，給 BLP 核對
+  int ds_fifo;  // -1 = 還沒有資料
+  u64 ds_cycles, ds_disp, ds_qne, ds_qne_nodisp, ds_hol, ds_headwait, ds_ri_sum, ds_ri_cyc, ds_ri_disp, ds_full, ds_bad;
+  std::vector<u64> ds_busy_h, ds_busy_sum, ds_busy_cyc;
   void clear() {
     arrived = scheduled = done = rd = wr = wb = first_touch = q_cycles = q_full = 0;
+    ds_fifo = -1;
+    ds_cycles = ds_disp = ds_qne = ds_qne_nodisp = ds_hol = ds_headwait = ds_ri_sum = ds_ri_cyc = ds_ri_disp = ds_full =
+        ds_bad = 0;
+    ds_busy_h.clear();
+    ds_busy_sum.clear();
+    ds_busy_cyc.clear();
     memset(st, 0, sizeof(st));
     memset(lat_n, 0, sizeof(lat_n));
     memset(q_sum, 0, sizeof(q_sum));
@@ -861,6 +871,21 @@ void print_p1d(bool final_block) {
   if (S.q_h.empty()) printf("-");
   for (size_t i = 0; i < S.q_h.size(); i++) printf(i ? ",%llu" : "%llu", S.q_h[i]);
   printf("\n");
+  // Phase I-f
+  if (S.ds_fifo >= 0) {
+    printf("P1DS sched=%s cycles=%llu disp=%llu qne=%llu qne_nodisp=%llu hol=%llu headwait=%llu ri_sum=%llu ri_cyc=%llu "
+           "ri_disp=%llu full=%llu bad=%llu busy_h=",
+           S.ds_fifo ? "fifo" : "frfcfs", S.ds_cycles, S.ds_disp, S.ds_qne, S.ds_qne_nodisp, S.ds_hol, S.ds_headwait,
+           S.ds_ri_sum, S.ds_ri_cyc, S.ds_ri_disp, S.ds_full, S.ds_bad);
+    for (size_t i = 0; i < S.ds_busy_h.size(); i++) printf(i ? ",%llu" : "%llu", S.ds_busy_h[i]);
+    printf("\n");
+    for (size_t ch = 0; ch < S.ds_busy_sum.size(); ch++)
+      printf("P1DS_CH ch=%u busy_sum=%llu busy_cyc=%llu\n", (unsigned)ch, S.ds_busy_sum[ch], S.ds_busy_cyc[ch]);
+    // FR-FCFS：沒派又有閒著可派的 bank 應該不會發生；FCFS：沒派時一定分成 hol 或 headwait
+    bool ok = S.ds_disp == S.scheduled && S.ds_bad == 0 &&
+              (S.ds_fifo ? S.ds_hol + S.ds_headwait == S.ds_qne_nodisp : S.ds_hol == 0);
+    printf("P1DS_CHECK disp_ok=%d ok=%d\n", S.ds_disp == S.scheduled, ok);
+  }
   u64 sst = 0;
   for (int w = 0; w < 2; w++)
     for (int k = 0; k < N_DST; k++) sst += S.st[w][k];
@@ -1306,4 +1331,35 @@ void p1d_cycle(unsigned ch, unsigned pending, unsigned cap) {
   if (cap && pending >= cap) S.q_full++;
   if (pending >= S.q_h.size()) S.q_h.resize(pending + 1, 0);
   S.q_h[pending]++;
+}
+
+// Phase I-f：DRAM 排程狀態（11.10 做法二）
+void p1ds_cycle(unsigned ch, unsigned nbk, bool fifo, unsigned q, unsigned busy, int disp, unsigned ready_idle,
+                bool full) {
+  p1d_seg_t &S = g_dseg;
+  S.ds_fifo = fifo ? 1 : 0;
+  S.ds_cycles++;
+  if (S.ds_busy_h.size() < nbk + 1) S.ds_busy_h.resize(nbk + 1, 0);
+  if (busy <= nbk) S.ds_busy_h[busy]++;
+  if (ch >= S.ds_busy_sum.size()) {
+    S.ds_busy_sum.resize(ch + 1, 0);
+    S.ds_busy_cyc.resize(ch + 1, 0);
+  }
+  S.ds_busy_sum[ch] += busy;
+  if (busy) S.ds_busy_cyc[ch]++;
+  if (disp < 0 || disp > 1) {
+    S.ds_bad++;
+    disp = disp < 0 ? 0 : 1;
+  }
+  S.ds_disp += disp;
+  if (q) S.ds_qne++;
+  if (q && !disp) {
+    S.ds_qne_nodisp++;
+    if (ready_idle) S.ds_hol++;  // FCFS：頭的 bank 忙、但後面有要去閒 bank 的請求；FR-FCFS 不應發生
+    else if (fifo) S.ds_headwait++;
+  }
+  S.ds_ri_sum += ready_idle;
+  if (ready_idle) S.ds_ri_cyc++;
+  if (ready_idle && disp) S.ds_ri_disp++;  // 派了一個之後仍有可派的 bank（每 cycle 只派 1 個的限制）
+  if (full) S.ds_full++;
 }

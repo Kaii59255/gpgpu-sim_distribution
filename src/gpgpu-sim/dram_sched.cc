@@ -87,6 +87,12 @@ void frfcfs_scheduler::add_req(dram_req_t *req) {
   }
 }
 
+// 計畫 2 Phase I-f：唯讀，不改排程狀態
+bool frfcfs_scheduler::bank_has_req(unsigned bank) const {
+  if (!m_queue[bank].empty()) return true;
+  return m_config->seperate_write_queue_enabled && !m_write_queue[bank].empty();
+}
+
 void frfcfs_scheduler::data_collection(unsigned int bank) {
   if (m_dram->m_gpu->gpu_sim_cycle > row_service_timestamp[bank]) {
     curr_row_service_time[bank] =

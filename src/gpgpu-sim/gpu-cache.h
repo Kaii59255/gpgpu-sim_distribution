@@ -167,6 +167,9 @@ struct cache_block_t {
 
   new_addr_type m_tag;
   new_addr_type m_block_addr;
+  // 計畫 2 M5（只用在 N 型 L1D，-gpgpu_l1d_m5 > 0）：已到的 sector、已送出還沒回來的 sector
+  mem_access_sector_mask_t m5_valid;
+  mem_access_sector_mask_t m5_pending;
 };
 
 struct line_cache_block : public cache_block_t {
@@ -192,6 +195,8 @@ struct line_cache_block : public cache_block_t {
     m_set_modified_on_fill = false;
     m_set_readable_on_fill = false;
     m_set_byte_mask_on_fill = false;
+    m5_valid.reset();
+    m5_pending.reset();
   }
   virtual void fill(unsigned time, mem_access_sector_mask_t sector_mask,
                     mem_access_byte_mask_t byte_mask) {
@@ -565,6 +570,7 @@ class cache_config {
     m_set_index_function = LINEAR_SET_FUNCTION;
     m_is_streaming = false;
     m_wr_percent = 0;
+    m_m5_mode = 0;
   }
   void init(char *config, FuncCache status) {
     cache_status = status;
@@ -819,6 +825,17 @@ class cache_config {
   new_addr_type mshr_addr(new_addr_type addr) const {
     return addr & ~(new_addr_type)(m_atom_sz - 1);
   }
+  // 計畫 2 M5：N 型 cache（128B line、128B coalescing、line 單位的 MSHR），miss 時只向下層要部分 sector
+  //   0 = 關閉（和原本完全相同）；1 = 只抓這次存取碰到的 sector；
+  //   2 = 只碰到 1 個 sector 時只抓它，2 個以上抓整條；3 = 一律抓整條（驗證用，cycles 必須和 0 相同）
+  bool m5_on() const { return m_m5_mode != 0 && m_cache_type == NORMAL; }
+  mem_access_sector_mask_t m5_fetch_mask(mem_access_sector_mask_t need) const {
+    mem_access_sector_mask_t all;
+    all.set();
+    if (need.none() || m_m5_mode == 3 || (m_m5_mode == 2 && need.count() >= 2))
+      return all;
+    return need;
+  }
   enum mshr_config_t get_mshr_type() const { return m_mshr_type; }
   void set_assoc(unsigned n) {
     // set new assoc. L1 cache dynamically resized in Volta
@@ -842,6 +859,7 @@ class cache_config {
   char *m_config_stringPrefShared;
   FuncCache cache_status;
   unsigned m_wr_percent;
+  unsigned m_m5_mode;  // 計畫 2 M5（-gpgpu_l1d_m5，只設在 L1D）
   write_allocate_policy_t get_write_allocate_policy() {
     return m_write_alloc_policy;
   }
@@ -1056,6 +1074,20 @@ class mshr_table {
     table::const_iterator i = m_data.find(block_addr);
     return (i == m_data.end()) ? 0 : (unsigned)i->second.m_list.size();
   }
+  // 計畫 2 M5：同一個 entry 可能有多個在途的子請求，全部回來才 mark_ready
+  void m5_inc(new_addr_type block_addr) { m_data[block_addr].m5_out++; }
+  unsigned m5_dec(new_addr_type block_addr) {
+    table::iterator i = m_data.find(block_addr);
+    assert(i != m_data.end() && i->second.m5_out > 0);
+    return --i->second.m5_out;
+  }
+  // entry 已經 mark_ready、正在放出等待者（M5 不能再往裡面追加請求）
+  bool m5_ready(new_addr_type block_addr) const {
+    for (std::list<new_addr_type>::const_iterator i = m_current_response.begin();
+         i != m_current_response.end(); ++i)
+      if (*i == block_addr) return true;
+    return false;
+  }
 
   void check_mshr_parameters(unsigned num_entries, unsigned max_merged) {
     assert(m_num_entries == num_entries &&
@@ -1073,7 +1105,8 @@ class mshr_table {
   struct mshr_entry {
     std::list<mem_fetch *> m_list;
     bool m_has_atomic;
-    mshr_entry() : m_has_atomic(false) {}
+    unsigned m5_out;  // 計畫 2 M5：在途的子請求數
+    mshr_entry() : m_has_atomic(false), m5_out(0) {}
   };
   typedef tr1_hash_map<new_addr_type, mshr_entry> table;
   typedef tr1_hash_map<new_addr_type, mshr_entry> line_table;
@@ -1406,7 +1439,7 @@ class baseline_cache : public cache_t {
   gpgpu_sim *m_gpu;
 
   struct extra_mf_fields {
-    extra_mf_fields() { m_valid = false; }
+    extra_mf_fields() { m_valid = false; m5_first = false; }
     extra_mf_fields(new_addr_type a, new_addr_type ad, unsigned i, unsigned d,
                     const cache_config &m_config) {
       m_valid = true;
@@ -1417,6 +1450,7 @@ class baseline_cache : public cache_t {
       pending_read = m_config.m_mshr_type == SECTOR_ASSOC
                          ? m_config.m_line_sz / SECTOR_SIZE
                          : 0;
+      m5_first = false;
     }
     bool m_valid;
     new_addr_type m_block_addr;
@@ -1427,6 +1461,10 @@ class baseline_cache : public cache_t {
     // transactions For example, a read request from non-sector L1 request sends
     // a request to sector L2
     unsigned pending_read;
+    // 計畫 2 M5：這個請求要的 sector、原本的 sector mask、是不是這條 line 的第一次抓取
+    mem_access_sector_mask_t m5_sectors;
+    mem_access_sector_mask_t m5_orig_mask;
+    bool m5_first;
   };
 
   typedef std::map<mem_fetch *, extra_mf_fields> extra_mf_fields_lookup;
@@ -1451,6 +1489,11 @@ class baseline_cache : public cache_t {
                          bool &do_miss, bool &wb, evicted_block_info &evicted,
                          std::list<cache_event> &events, bool read_only,
                          bool wa);
+  // 計畫 2 M5：把 mf 改成只要 sectors 的請求送下去；回覆在 m5_fill 處理
+  void m5_send(mem_fetch *mf, new_addr_type mshr_addr, unsigned cache_index,
+               mem_access_sector_mask_t sectors, bool first, unsigned time,
+               std::list<cache_event> &events, bool wa);
+  void m5_fill(mem_fetch *mf, unsigned time);
 
   /// Sub-class containing all metadata for port bandwidth management
   class bandwidth_management {

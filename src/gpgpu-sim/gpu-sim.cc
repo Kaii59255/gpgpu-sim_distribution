@@ -369,6 +369,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "l1 banks hashing function", "0");
   option_parser_register(opp, "-gpgpu_l1_latency", OPT_UINT32,
                          &m_L1D_config.l1_latency, "L1 Hit Latency", "1");
+  // 計畫 2 M5：N 型 L1D miss 時只向 L2 要部分 sector（0 = 關閉，見 gpu-cache.h cache_config::m5_fetch_mask）
+  option_parser_register(opp, "-gpgpu_l1d_m5", OPT_UINT32,
+                         &m_L1D_config.m_m5_mode,
+                         "L1D partial-sector fetch (0=off, 1=touched sectors, "
+                         "2=one sector or whole line, 3=whole line)",
+                         "0");
   option_parser_register(opp, "-gpgpu_smem_latency", OPT_UINT32, &smem_latency,
                          "smem Latency", "3");
   option_parser_register(opp, "-gpgpu_cache:dl1PrefL1", OPT_CSTR,

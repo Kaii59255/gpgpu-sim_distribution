@@ -118,6 +118,9 @@ class mem_fetch {
   mem_access_sector_mask_t get_access_sector_mask() const {
     return m_access.get_sector_mask();
   }
+  void set_access_sector_mask(mem_access_sector_mask_t m) {  // 計畫 2 M5
+    m_access.set_sector_mask(m);
+  }
 
   address_type get_pc() const { return m_inst.empty() ? -1 : m_inst.pc; }
   const warp_inst_t &get_inst() { return m_inst; }

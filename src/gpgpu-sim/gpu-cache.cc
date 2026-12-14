@@ -65,6 +65,22 @@ struct rf_counter_t {
   }
 };
 static rf_counter_t g_rf_counter;
+// ===== 計畫 2 M5 計數（只有 -gpgpu_l1d_m5 > 0 時才會累加、才會印）=====
+struct m5_counter_t {
+  unsigned mode;
+  unsigned long long fresh[5], addon[5], sectors, addon_ready_rf, addon_full_rf;
+  m5_counter_t() : mode(0), sectors(0), addon_ready_rf(0), addon_full_rf(0) {
+    for (int i = 0; i < 5; i++) fresh[i] = addon[i] = 0;
+  }
+  ~m5_counter_t() {
+    if (!mode) return;
+    printf("M5_STATS mode=%u fresh=%llu,%llu,%llu,%llu addon=%llu,%llu,%llu,%llu sectors=%llu addon_ready_rf=%llu addon_full_rf=%llu\n",
+           mode, fresh[1], fresh[2], fresh[3], fresh[4], addon[1], addon[2], addon[3], addon[4], sectors,
+           addon_ready_rf, addon_full_rf);
+    fflush(stdout);
+  }
+};
+static m5_counter_t g_m5;
 static inline int rf_count(const std::string &name, int reason) {
   std::vector<unsigned long long> &v = g_rf_counter.by_cache[name];
   if (v.empty()) v.assign(NUM_CACHE_RESERVATION_FAIL_STATUS, 0);
@@ -690,6 +706,20 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
     unsigned index = set_index * m_config.m_assoc + way;
     cache_block_t *line = m_lines[index];
     if (line->m_tag == tag) {
+      // 計畫 2 M5：讀取時依 sector 判斷（line 的配置、替換照舊以 line 為單位）
+      if (m_config.m5_on() && !is_write && line->get_status(mask) != INVALID) {
+        idx = index;
+        mem_access_sector_mask_t need = mask;
+        if (need.none()) need.set();
+        mem_access_sector_mask_t have = line->m5_valid, pend = line->m5_pending;
+        if (line->is_reserved_line()) {
+          // pending 為空的 RESERVED line（沒有請求在途）照原本的行為當成 HIT_RESERVED
+          return ((need & ~(have | pend)).none() || pend.none()) ? HIT_RESERVED
+                                                                  : SECTOR_MISS;
+        }
+        if ((need & ~have).none()) return HIT;  // N 型的 line 一律可讀
+        return (need & ~(have | pend)).none() ? HIT_RESERVED : SECTOR_MISS;
+      }
       if (line->get_status(mask) == RESERVED) {
         idx = index;
         return HIT_RESERVED;
@@ -712,7 +742,9 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
         assert(line->get_status(mask) == INVALID);
       }
     }
-    if (!line->is_reserved_line()) {
+    // 計畫 2 M5：還有 sector 在途的 line 不能被替換（回覆會依 cache index 填回）
+    if (!line->is_reserved_line() &&
+        !(m_config.m5_on() && line->m5_pending.any())) {
       // percentage of dirty lines in the cache
       // number of dirty lines / total lines in the cache
       float dirty_line_percentage =
@@ -802,6 +834,12 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
       }
       break;
     case SECTOR_MISS:
+      if (m_config.m5_on()) {  // 計畫 2 M5：line 在、缺 sector；不配置 line
+        m_sector_miss++;
+        shader_cache_access_log(m_core_id, m_type_id, 1);
+        m_lines[idx]->set_last_access_time(time, mf->get_access_sector_mask());
+        break;
+      }
       assert(m_config.m_cache_type == SECTOR);
       m_sector_miss++;
       shader_cache_access_log(m_core_id, m_type_id, 1);  // log cache misses
@@ -1659,6 +1697,10 @@ void baseline_cache::cycle() {
 /// Interface for response from lower memory level (model bandwidth restictions
 /// in caller)
 void baseline_cache::fill(mem_fetch *mf, unsigned time) {
+  if (m_config.m5_on()) {  // 計畫 2 M5
+    m5_fill(mf, time);
+    return;
+  }
   mem_fetch *xcrit = mf;  // XSM3：最後回來的 sector（關鍵路徑），延後刪除
   if (m_config.m_mshr_type == SECTOR_ASSOC) {
     assert(mf->get_original_mf());
@@ -1704,6 +1746,77 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   m_extra_mf_fields.erase(mf);
   m_bandwidth_management.use_fill_port(mf);
   if (xcrit != mf) delete xcrit;  // XSM3：原本在上面刪除，延後到這裡
+}
+
+// 計畫 2 M5：把 mf 改成只要 sectors 的請求送下去（原本的大小、位址、sector mask 存在 extra fields，fill 時還原）
+void baseline_cache::m5_send(mem_fetch *mf, new_addr_type mshr_addr,
+                             unsigned cache_index,
+                             mem_access_sector_mask_t sectors, bool first,
+                             unsigned time, std::list<cache_event> &events,
+                             bool wa) {
+  assert(sectors.any());
+  extra_mf_fields x(mshr_addr, mf->get_addr(), cache_index,
+                    mf->get_data_size(), m_config);
+  x.pending_read = sectors.count();  // L2 會依 sector mask 拆成這麼多個回覆
+  x.m5_sectors = sectors;
+  x.m5_orig_mask = mf->get_access_sector_mask();
+  x.m5_first = first;
+  m_extra_mf_fields[mf] = x;
+  m_mshrs.m5_inc(mshr_addr);
+  g_m5.sectors += sectors.count();
+  if (sectors.all()) {  // 和原本完全相同（sector mask 不動，L2 走 128B 的拆法）
+    mf->set_data_size(m_config.get_atom_sz());
+    mf->set_addr(mshr_addr);
+  } else if (sectors.count() == 1) {
+    // L2 的 breakdown 對「32B、1 個 sector」直接用原請求，所以位址要是那個 sector 的位址
+    unsigned i = 0;
+    while (!sectors.test(i)) i++;
+    mf->set_data_size(SECTOR_SIZE);
+    mf->set_addr(mshr_addr + SECTOR_SIZE * i);
+    mf->set_access_sector_mask(sectors);
+  } else {  // 2、3 個 sector：L2 依 sector mask 拆，位址是 line 起點
+    mf->set_data_size(SECTOR_SIZE * sectors.count());
+    mf->set_addr(mshr_addr);
+    mf->set_access_sector_mask(sectors);
+  }
+  m_miss_queue.push_back(mf);
+  mf->set_status(m_miss_queue_status, time);
+  if (!wa) events.push_back(cache_event(READ_REQUEST_SENT));
+}
+
+// 計畫 2 M5：子請求的回覆。一個子請求的 sector 都回來後設 valid；同一個 MSHR entry 的子請求全部回來才放出等待者
+void baseline_cache::m5_fill(mem_fetch *mf, unsigned time) {
+  mem_fetch *orig = mf->get_original_mf() ? mf->get_original_mf() : mf;
+  extra_mf_fields_lookup::iterator e = m_extra_mf_fields.find(orig);
+  assert(e != m_extra_mf_fields.end());
+  assert(e->second.m_valid && e->second.pending_read > 0);
+  e->second.pending_read--;
+  if (e->second.pending_read > 0) {
+    if (mf != orig) delete mf;  // 等同一個子請求的其他 sector
+    return;
+  }
+  mem_fetch *xcrit = mf;  // 最後回來的 sector（關鍵路徑）
+  mf = orig;
+  mf->set_data_size(e->second.m_data_size);
+  mf->set_addr(e->second.m_addr);
+  mf->set_access_sector_mask(e->second.m5_orig_mask);
+  cache_block_t *b = m_tag_array->get_block(e->second.m_cache_index);
+  if (e->second.m5_first) m_tag_array->fill(e->second.m_cache_index, time, mf);
+  b->m5_valid |= e->second.m5_sectors;
+  b->m5_pending &= ~e->second.m5_sectors;
+  lat_note(m_name, e->second.m_block_addr, mf, xcrit, time);
+  if (m_mshrs.m5_dec(e->second.m_block_addr) == 0) {
+    bool has_atomic = false;
+    m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
+    if (has_atomic) {
+      if (!b->is_modified_line()) m_tag_array->inc_dirty();
+      b->set_status(MODIFIED, mf->get_access_sector_mask());
+      b->set_byte_mask(mf);
+    }
+  }
+  m_extra_mf_fields.erase(mf);
+  m_bandwidth_management.use_fill_port(mf);
+  if (xcrit != mf) delete xcrit;
 }
 
 /// Checks if mf is waiting to be filled by lower memory level
@@ -1792,6 +1905,54 @@ void baseline_cache::send_read_request(new_addr_type addr,
   new_addr_type mshr_addr = m_config.mshr_addr(mf->get_addr());
   bool mshr_hit = m_mshrs.probe(mshr_addr);
   bool mshr_avail = !m_mshrs.full(mshr_addr);
+  // 計畫 2 M5：line 在（含在途）但缺 sector → 追加請求；line 不在 → 下面原本的新 miss 路徑只抓需要的 sector
+  bool m5 = m_config.m5_on() && !mf->get_is_write();
+  mem_access_sector_mask_t m5_fetch;
+  if (m5) {
+    assert(m_config.m_mshr_type == SECTOR_ASSOC &&
+           m_config.m_alloc_policy == ON_MISS && !read_only);
+    g_m5.mode = m_config.m_m5_mode;
+    mem_access_sector_mask_t need = mf->get_access_sector_mask();
+    m5_fetch = m_config.m5_fetch_mask(need);
+    cache_block_t *b = m_tag_array->get_block(cache_index);
+    bool present =
+        !b->is_invalid_line() && b->m_tag == m_config.tag(block_addr);
+    if (present) {
+      bool orphan = b->is_reserved_line() && b->m5_pending.none();
+      mem_access_sector_mask_t missing =
+          orphan ? m5_fetch : (m5_fetch & ~(b->m5_valid | b->m5_pending));
+      if (missing.any() && !(orphan && mshr_hit)) {
+        if (mshr_hit && m_mshrs.m5_ready(mshr_addr)) {
+          // entry 已回填、正在放出等待者，不能再追加：這次 RF，下個 cycle 重試
+          g_m5.addon_ready_rf++;
+          (rf_count(m_name, MSHR_MERGE_ENRTY_FAIL),
+           xsm_note_rf(m_name, mf->get_addr(), MSHR_MERGE_ENRTY_FAIL)),
+              m_stats.inc_fail_stats(mf->get_access_type(),
+                                     MSHR_MERGE_ENRTY_FAIL, mf->get_streamID());
+          return;
+        }
+        if (mshr_avail && m_miss_queue.size() < m_config.m_miss_queue_size) {
+          m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
+          m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge, m_mshrs.num_used(), m_config.m_mshr_entries);
+          b->m5_pending |= missing;
+          g_m5.addon[missing.count()]++;
+          m5_send(mf, mshr_addr, cache_index, missing, orphan, time, events, wa);
+          do_miss = true;
+        } else {
+          g_m5.addon_full_rf++;
+          if (!mshr_avail && mshr_hit)
+            (rf_count(m_name, MSHR_MERGE_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_MERGE_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_MERGE_ENRTY_FAIL, mf->get_streamID());
+          else if (!mshr_avail)
+            (rf_count(m_name, MSHR_ENRTY_FAIL), xsm_note_rf(m_name, mf->get_addr(), MSHR_ENRTY_FAIL)), m_stats.inc_fail_stats(mf->get_access_type(), MSHR_ENRTY_FAIL, mf->get_streamID());
+          else
+            (rf_count(m_name, MISS_QUEUE_FULL), xsm_note_rf(m_name, mf->get_addr(), MISS_QUEUE_FULL)), m_stats.inc_fail_stats(mf->get_access_type(), MISS_QUEUE_FULL, mf->get_streamID());
+        }
+        return;
+      }
+      // 缺的 sector 都已在途：照原本的 MSHR 合併（下面第一個分支）
+      if (!orphan) assert(mshr_hit);
+    }
+  }
   if (mshr_hit && mshr_avail) {
     if (read_only)
       m_tag_array->access(block_addr, time, cache_index, mf);
@@ -1816,6 +1977,13 @@ void baseline_cache::send_read_request(new_addr_type addr,
       m_tag_array->access(block_addr, time, cache_index, wb, evicted, mf);
 
     m_mshrs.add(mshr_addr, mf), mshr_note_add(m_name, mshr_addr, time, m_mshrs.merged_count(mshr_addr), m_config.m_mshr_max_merge, m_mshrs.num_used(), m_config.m_mshr_entries);
+    if (m5) {  // 計畫 2 M5：新配置的 line，只抓需要的 sector
+      m_tag_array->get_block(cache_index)->m5_pending = m5_fetch;
+      g_m5.fresh[m5_fetch.count()]++;
+      m5_send(mf, mshr_addr, cache_index, m5_fetch, true, time, events, wa);
+      do_miss = true;
+      return;
+    }
     m_extra_mf_fields[mf] = extra_mf_fields(
         mshr_addr, mf->get_addr(), cache_index, mf->get_data_size(), m_config);
     mf->set_data_size(m_config.get_atom_sz());

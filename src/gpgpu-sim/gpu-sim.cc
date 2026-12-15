@@ -2043,6 +2043,8 @@ void gpgpu_sim::cycle() {
       // SECTOR_CHUNCK_SIZE requests, so ensure you have enough buffer for them
       if (m_memory_sub_partition[i]->full(SECTOR_CHUNCK_SIZE)) {
         gpu_stall_dramfull++;
+        // 計畫 2 P1M：只在 icnt 真的有封包要進來時才算 ICNT→L2 queue 阻塞
+        if (icnt_has_packet(m_shader_config->mem2device(i))) p1m_in_blocked(i);
       } else {
         mem_fetch *mf = (mem_fetch *)icnt_pop(m_shader_config->mem2device(i));
         m_memory_sub_partition[i]->push(mf, gpu_sim_cycle + gpu_tot_sim_cycle);

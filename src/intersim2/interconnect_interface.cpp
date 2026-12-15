@@ -203,6 +203,16 @@ void InterconnectInterface::Push(unsigned input_deviceID, unsigned output_device
 //  }
 }
 
+// 計畫 2 P1M：只讀，不改 round-robin 狀態
+bool InterconnectInterface::HasPacketFor(unsigned deviceID) const
+{
+  int icntID = _node_map.find(deviceID)->second;
+  int subnet = deviceID < _n_shader ? 1 : 0;
+  for (int vc = 0; vc < _vcs; vc++)
+    if (_boundary_buffer[subnet][icntID][vc].HasPacket()) return true;
+  return false;
+}
+
 void* InterconnectInterface::Pop(unsigned deviceID)
 {
   int icntID = _node_map[deviceID];

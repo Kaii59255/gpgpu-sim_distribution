@@ -16,6 +16,19 @@
 
 typedef unsigned long long u64;
 
+void p1m_print_clear();
+// P1M 的計數放在最前面，確保比程式結束時印最後一段的 g_final 晚解構
+namespace {
+struct p1m_t {
+  unsigned long long sp_cyc, any, n[6], dram_cyc, fromdram;
+  std::vector<unsigned char> in;
+  void clear() {
+    sp_cyc = any = dram_cyc = fromdram = 0;
+    memset(n, 0, sizeof(n));
+  }
+} g_p1m = p1m_t();
+}  // namespace
+
 namespace {
 
 // ===================== warp／CTA 身分 =====================
@@ -911,6 +924,7 @@ struct p1final_t {
     p1d_flush();
     print_p1d(true);
     p1n_print(true);
+    p1m_print_clear();
     if (g_tr) fclose(g_tr);
     if (g_dtr) fclose(g_dtr);
     fflush(stdout);
@@ -1128,6 +1142,7 @@ void p1_kernel_end(const std::string &names, const std::string &uids, unsigned l
   p1d_flush();
   print_p1d(false);
   p1n_print(false);
+  p1m_print_clear();
   fflush(stdout);
   clear_all();
   g_rl[0].clear();
@@ -1362,4 +1377,38 @@ void p1ds_cycle(unsigned ch, unsigned nbk, bool fifo, unsigned q, unsigned busy,
   if (ready_idle) S.ds_ri_cyc++;
   if (ready_idle && disp) S.ds_ri_disp++;  // 派了一個之後仍有可派的 bank（每 cycle 只派 1 個的限制）
   if (full) S.ds_full++;
+}
+
+// ===================== Phase I-g：memory partition 阻塞（P1M_）=====================
+// 單位：sub-partition × L2 cycle（DRAM→L2 是 memory partition × DRAM cycle）。同一個 cycle 可以同時有多種阻塞，各自加 1；
+// any_l2 = 至少一種 L2 domain 阻塞的 sub-partition cycle 數。主路徑（ICNT→L2 queue 的頭）依程式檢查順序只記第一個：
+// L2→DRAM queue 滿 → L2→ICNT queue 滿 → data port 忙 → L2 reservation fail。
+
+void p1m_in_blocked(unsigned sp) {
+  if (sp >= g_p1m.in.size()) g_p1m.in.resize(sp + 1, 0);
+  g_p1m.in[sp] = 1;
+}
+
+void p1m_sp_cycle(unsigned sp, unsigned flags) {
+  if (sp < g_p1m.in.size() && g_p1m.in[sp]) {
+    flags |= P1M_IN;
+    g_p1m.in[sp] = 0;
+  }
+  g_p1m.sp_cyc++;
+  for (int k = 0; k < 6; k++)
+    if (flags & (1u << k)) g_p1m.n[k]++;
+  if (flags) g_p1m.any++;
+}
+
+void p1m_dram_cycle(bool return_blocked) {
+  g_p1m.dram_cyc++;
+  if (return_blocked) g_p1m.fromdram++;
+}
+
+void p1m_print_clear() {
+  printf("P1M_STALL sp_cycles=%llu any_l2=%llu icnt_to_l2_full=%llu l2_to_icnt_full=%llu l2_to_dram_full=%llu "
+         "l2_port_busy=%llu l2_rf=%llu l2_fill_port_busy=%llu dram_cycles=%llu dram_to_l2_full=%llu\n",
+         g_p1m.sp_cyc, g_p1m.any, g_p1m.n[0], g_p1m.n[1], g_p1m.n[2], g_p1m.n[3], g_p1m.n[4], g_p1m.n[5],
+         g_p1m.dram_cyc, g_p1m.fromdram);
+  g_p1m.clear();
 }

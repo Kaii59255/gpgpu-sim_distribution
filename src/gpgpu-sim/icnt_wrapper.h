@@ -60,6 +60,8 @@ extern icnt_display_overall_stats_p icnt_display_overall_stats;
 extern icnt_display_state_p icnt_display_state;
 extern icnt_get_flit_size_p icnt_get_flit_size;
 extern unsigned g_network_mode;
+// 計畫 2 P1M：output 有封包在等（只讀；只支援 intersim2，local xbar 一律回 false）
+bool icnt_has_packet(unsigned output);
 
 enum network_mode { INTERSIM = 1, LOCAL_XBAR = 2, N_NETWORK_MODE };
 

@@ -41,6 +41,7 @@
 #include "../statwrapper.h"
 #include "dram.h"
 #include "gpu-cache.h"
+#include "p1_stats.h"
 #include "gpu-sim.h"
 #include "histogram.h"
 #include "l2cache.h"
@@ -311,6 +312,7 @@ void memory_partition_unit::dram_cycle() {
     unsigned dest_global_spid = mf_return->get_sub_partition_id();
     int dest_spid = global_sub_partition_id_to_local_id(dest_global_spid);
     assert(m_sub_partition[dest_spid]->get_id() == dest_global_spid);
+    p1m_dram_cycle(m_sub_partition[dest_spid]->dram_L2_queue_full());  // 計畫 2 P1M
     if (!m_sub_partition[dest_spid]->dram_L2_queue_full()) {
       if (mf_return->get_access_type() == L1_WRBK_ACC) {
         m_sub_partition[dest_spid]->set_done(mf_return);
@@ -327,6 +329,7 @@ void memory_partition_unit::dram_cycle() {
       m_dram->return_queue_pop();
     }
   } else {
+    p1m_dram_cycle(false);  // 計畫 2 P1M
     m_dram->return_queue_pop();
   }
 
@@ -463,8 +466,10 @@ memory_sub_partition::~memory_sub_partition() {
 }
 
 void memory_sub_partition::cache_cycle(unsigned cycle) {
+  unsigned p1m = 0;  // 計畫 2 P1M：這個 cycle 的阻塞（只記錄，不改行為）
   // L2 fill responses
   if (!m_config->m_L2_config.disabled()) {
+    if (m_L2cache->access_ready() && m_L2_icnt_queue->full()) p1m |= P1M_OUT;
     if (m_L2cache->access_ready() && !m_L2_icnt_queue->full()) {
       mem_fetch *mf = m_L2cache->next_access();
       if (mf->get_access_type() !=
@@ -500,6 +505,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
         m_L2cache->fill(mf, m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
                                 m_memcpy_cycle_offset);
         m_dram_L2_queue->pop();
+      } else {
+        p1m |= P1M_FILLPORT;
       }
     } else if (!m_L2_icnt_queue->full()) {
       if (mf->is_write() && mf->get_type() == WRITE_ACK)
@@ -507,6 +514,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
                        m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
       m_L2_icnt_queue->push(mf);
       m_dram_L2_queue->pop();
+    } else {
+      p1m |= P1M_OUT;
     }
   }
 
@@ -514,6 +523,7 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
   if (!m_config->m_L2_config.disabled()) m_L2cache->cycle();
 
   // new L2 texture accesses and/or non-texture accesses
+  if (m_L2_dram_queue->full() && !m_icnt_L2_queue->empty()) p1m |= P1M_TODRAM;
   if (!m_L2_dram_queue->full() && !m_icnt_L2_queue->empty()) {
     mem_fetch *mf = m_icnt_L2_queue->top();
     if (!m_config->m_L2_config.disabled() &&
@@ -530,8 +540,10 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
                                   m_memcpy_cycle_offset,
                               events);
         // XSM3（instrumentation）：記錄 L2 的結果與被擋下的次數
-        if (status == RESERVATION_FAIL)
+        if (status == RESERVATION_FAIL) {
           mf->m_l2rf++;
+          p1m |= P1M_RF;
+        }
         else if (mf->m_l2res == 0xff)
           mf->m_l2res = (unsigned char)status;
         bool write_sent = was_write_sent(events);
@@ -580,6 +592,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
           assert(!read_sent);
           // L2 cache lock-up: will try again next cycle
         }
+      } else {
+        p1m |= output_full ? P1M_OUT : P1M_PORT;
       }
     } else {
       // L2 is disabled or non-texture access to texture-only L2
@@ -592,6 +606,9 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
 
   // ROP delay queue
   if (!m_rop.empty() && (cycle >= m_rop.front().ready_cycle) &&
+      m_icnt_L2_queue->full())
+    p1m |= P1M_IN;
+  if (!m_rop.empty() && (cycle >= m_rop.front().ready_cycle) &&
       !m_icnt_L2_queue->full()) {
     mem_fetch *mf = m_rop.front().req;
     m_rop.pop();
@@ -599,6 +616,7 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
     mf->set_status(IN_PARTITION_ICNT_TO_L2_QUEUE,
                    m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
   }
+  p1m_sp_cycle(m_id, p1m);
 }
 
 bool memory_sub_partition::full() const { return m_icnt_L2_queue->full(); }

@@ -58,6 +58,7 @@ public:
   virtual void Advance();
   virtual bool Busy() const;
   virtual bool HasBuffer(unsigned deviceID, unsigned int size) const;
+  bool HasPacketFor(unsigned deviceID) const;  // 計畫 2 P1M：這個裝置的 boundary buffer 有沒有封包在等（只讀）
   virtual void DisplayStats() const;
   virtual void DisplayOverallStats() const;
   unsigned GetFlitSize() const;

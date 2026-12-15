@@ -87,6 +87,13 @@ void p1ds_cycle(unsigned ch, unsigned nbk, bool fifo, unsigned q, unsigned busy,
 // ---- Phase I-e：router buffer（行首 P1N_；實作在 intersim2/interconnect_interface.cpp，規格見 plan2/PROGRESS.md 11.7）----
 void p1n_print(bool final_block);  // 印出這一段的 P1N_* 並清除
 
+// ---- Phase I-g：memory partition 阻塞（行首 P1M_；六種阻塞依 Dublish et al. 的分類）----
+// 每個 L2 sub-partition 每個 L2 cycle 呼叫 p1m_sp_cycle（cache_cycle 結尾），flags 是這個 cycle 發生的阻塞：
+enum p1m_kind { P1M_IN = 1, P1M_OUT = 2, P1M_TODRAM = 4, P1M_PORT = 8, P1M_RF = 16, P1M_FILLPORT = 32 };
+void p1m_in_blocked(unsigned sp);                  // gpu-sim.cc：icnt 有封包要進這個 sub-partition，但 ICNT→L2 queue 放不下
+void p1m_sp_cycle(unsigned sp, unsigned flags);     // l2cache.cc memory_sub_partition::cache_cycle 結尾
+void p1m_dram_cycle(bool return_blocked);           // l2cache.cc memory_partition_unit::dram_cycle：DRAM 回傳被 DRAM→L2 queue 擋住
+
 // ---- 每個 kernel 結束（gpu-sim.cc 的 print_stats）----
 void p1_kernel_end(const std::string &names, const std::string &uids,
                    unsigned long long kernel_cycles);

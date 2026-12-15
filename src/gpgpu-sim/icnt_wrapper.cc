@@ -196,3 +196,9 @@ void icnt_wrapper_init() {
       break;
   }
 }
+
+// 計畫 2 P1M
+bool icnt_has_packet(unsigned output) {
+  if (g_network_mode != INTERSIM || !g_icnt_interface) return false;
+  return g_icnt_interface->HasPacketFor(output);
+}

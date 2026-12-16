@@ -729,7 +729,9 @@ struct p1d_bank_t {
   u64 arr_run, srv_run, seq;
   std::unordered_map<unsigned, std::pair<u64, u64> > last;  // row → (上次到達時間, 到達序號)
   p1d_look_t look[NLW];
-  p1d_bank_t() : arr_row(-1), srv_row(-1), arr_run(0), srv_run(0), seq(0) {}
+  u64 last_done;  // Phase I-h：這個 bank 上一個請求完成的 core cycle
+  bool has_done;
+  p1d_bank_t() : arr_row(-1), srv_row(-1), arr_run(0), srv_run(0), seq(0), last_done(0), has_done(false) {}
 };
 struct p1d_ch_t {
   std::vector<p1d_bank_t> bk;
@@ -756,7 +758,15 @@ struct p1d_seg_t {
   int ds_fifo;  // -1 = 還沒有資料
   u64 ds_cycles, ds_disp, ds_qne, ds_qne_nodisp, ds_hol, ds_headwait, ds_ri_sum, ds_ri_cyc, ds_ri_disp, ds_full, ds_bad;
   std::vector<u64> ds_busy_h, ds_busy_sum, ds_busy_cyc;
+  // Phase I-h（P1DR）：[0] = row hit、[1] = 要切換（conflict 或 miss）
+  u64 gap_n[2], gap_sum[2], max_wait, bk_cyc, bk_sw, bk_col, bk_wait, bk_idle, sort_n, sort_aged, sort_diff;
+  p1lh_t gap_h[2];
   void clear() {
+    memset(gap_n, 0, sizeof(gap_n));
+    memset(gap_sum, 0, sizeof(gap_sum));
+    gap_h[0].clear();
+    gap_h[1].clear();
+    max_wait = bk_cyc = bk_sw = bk_col = bk_wait = bk_idle = sort_n = sort_aged = sort_diff = 0;
     arrived = scheduled = done = rd = wr = wb = first_touch = q_cycles = q_full = 0;
     ds_fifo = -1;
     ds_cycles = ds_disp = ds_qne = ds_qne_nodisp = ds_hol = ds_headwait = ds_ri_sum = ds_ri_cyc = ds_ri_disp = ds_full =
@@ -905,6 +915,14 @@ void print_p1d(bool final_block) {
   bool look_ok = true;
   for (int k = 0; k < NLW; k++) look_ok = look_ok && S.look_n[k] == S.arrived;
   printf("P1D_CHECK status_ok=%d look_ok=%d%s\n", sst == S.scheduled, look_ok, final_block ? " final=1" : "");
+  // Phase I-h：gap 是 core cycle；bank 狀態是 bank × DRAM cycle（6 個 channel 加總）
+  printf("P1DR gap_hit_n=%llu gap_hit_sum=%llu gap_sw_n=%llu gap_sw_sum=%llu max_wait=%llu bank_cycles=%llu sw=%llu col=%llu "
+         "wait=%llu idle=%llu sort_n=%llu sort_aged=%llu sort_diff=%llu",
+         S.gap_n[0], S.gap_sum[0], S.gap_n[1], S.gap_sum[1], S.max_wait, S.bk_cyc, S.bk_sw, S.bk_col, S.bk_wait, S.bk_idle,
+         S.sort_n, S.sort_aged, S.sort_diff);
+  S.gap_h[0].print("gap_hit_h");
+  S.gap_h[1].print("gap_sw_h");
+  printf("\n");
 }
 
 // 程式結束：仍存活的 instance 以 at_end 結束，印最後一段（uid=end），並印從未再配置的換出數
@@ -1308,6 +1326,7 @@ void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active, unsigned c
   r->p1_st = st;
   p1d_seg_t &S = g_dseg;
   S.scheduled++;
+  if (now >= r->p1_arr && now - r->p1_arr > S.max_wait) S.max_wait = now - r->p1_arr;  // Phase I-h
   S.st[r->rw == WRITE ? 1 : 0][st]++;
   p1d_bank_t &B = dbank(ch, nbk, r->bk);
   if ((long long)r->row == B.srv_row) {
@@ -1325,6 +1344,18 @@ void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now) {
   S.done++;
   if (r->p1_st < 0) return;
   int st = r->p1_st;
+  // Phase I-h：同一個 bank 前後兩個請求完成的間隔；只算這個請求在上一個完成前就已到達的（bank 一直有事做）
+  if (ch < g_dch.size() && r->bk < g_dch[ch].bk.size()) {
+    p1d_bank_t &B = g_dch[ch].bk[r->bk];
+    if (B.has_done && r->p1_arr <= B.last_done && now >= B.last_done) {
+      int k = st == D_HIT ? 0 : 1;
+      S.gap_n[k]++;
+      S.gap_sum[k] += now - B.last_done;
+      S.gap_h[k].add(now - B.last_done);
+    }
+    B.last_done = now;
+    B.has_done = true;
+  }
   S.lat_n[st]++;
   S.q_sum[st] += r->p1_sch >= r->p1_arr ? r->p1_sch - r->p1_arr : 0;
   S.s_sum[st] += now >= r->p1_sch ? now - r->p1_sch : 0;
@@ -1338,6 +1369,22 @@ void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now) {
             r->data ? (int)r->data->get_access_type() : -1, w.ok ? (int)w.sm : -1, w.ok ? (int)w.dyn : -1,
             w.ok ? (long long)w.cta : -1LL, r->p1_arr, r->p1_sch, (u64)now, DSTN[st]);
   }
+}
+
+void p1dr_bank_cycle(unsigned sw, unsigned col, unsigned wait, unsigned idle) {
+  p1d_seg_t &S = g_dseg;
+  S.bk_cyc += sw + col + wait + idle;
+  S.bk_sw += sw;
+  S.bk_col += col;
+  S.bk_wait += wait;
+  S.bk_idle += idle;
+}
+
+void p1dr_sort(bool aged, bool differs) {
+  p1d_seg_t &S = g_dseg;
+  S.sort_n++;
+  if (aged) S.sort_aged++;
+  if (differs) S.sort_diff++;
 }
 
 void p1d_cycle(unsigned ch, unsigned pending, unsigned cap) {

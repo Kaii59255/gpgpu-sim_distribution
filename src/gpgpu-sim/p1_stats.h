@@ -76,6 +76,11 @@ void p1d_sched(unsigned ch, unsigned nbk, dram_req_t *r, bool active,
                unsigned cur_row, unsigned long long now);
 void p1d_done(unsigned ch, dram_req_t *r, unsigned long long now);  // 資料傳完
 void p1d_cycle(unsigned ch, unsigned pending, unsigned cap);  // 每個 DRAM cycle 的排程 queue 長度
+// ---- Phase I-h：row 連續／切換的時間差（行首 P1DR；規格見研究倉庫 plan2/PROGRESS.md 11.13）----
+// dram_t::cycle 發完命令後每個 DRAM cycle 呼叫：各狀態的 bank 數（切換中／發出 column 命令／row 對了在等時序／沒有請求）
+void p1dr_bank_cycle(unsigned sw, unsigned col, unsigned wait, unsigned idle);
+// FR-FCFS 換 row 時（只在 -p1_dram_rowsort 開啟時）：aged = 最舊的請求超過上限；differs = 挑的 row 不是最舊請求的
+void p1dr_sort(bool aged, bool differs);
 
 // ---- Phase I-f：DRAM 排程狀態（行首 P1DS；規格見研究倉庫 plan2/PROGRESS.md 11.10 做法二）----
 // dram_t::cycle 排程後每個 DRAM cycle 呼叫：fifo = FCFS；q = queue 裡的請求數；busy = 有 mrq 的 bank 數；

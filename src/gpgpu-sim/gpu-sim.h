@@ -332,6 +332,8 @@ class memory_config {
   bool l2_ideal;
   unsigned gpgpu_frfcfs_dram_sched_queue_size;
   unsigned gpgpu_dram_return_queue_size;
+  // 計畫 2 Phase I-h（P1DR）：FR-FCFS 換 row 時改挑請求最多的 row；值 = 最舊請求的等待上限（core cycle），0 = 關閉
+  unsigned p1_dram_rowsort;
   enum dram_ctrl_t scheduler_type;
   bool gpgpu_memlatency_stat;
   unsigned m_n_mem;

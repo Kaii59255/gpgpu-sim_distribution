@@ -149,7 +149,27 @@ dram_req_t *frfcfs_scheduler::schedule(unsigned bank, unsigned curr_row) {
         bin_ptr = m_current_bins[bank].find(curr_row);
     if (bin_ptr == m_current_bins[bank].end()) {
       dram_req_t *req = m_current_queue[bank].back();
-      bin_ptr = m_current_bins[bank].find(req->row);
+      unsigned pick_row = req->row;  // 原本：最舊請求的 row
+      if (m_config->p1_dram_rowsort) {
+        // 計畫 2 Phase I-h：改挑 queue 裡請求最多的 row（同數時保留最舊請求的 row）；
+        // 最舊的請求已等超過上限時照原本挑它，避免餓死
+        unsigned long long now =
+            m_dram->m_gpu->gpu_sim_cycle + m_dram->m_gpu->gpu_tot_sim_cycle;
+        bool aged = now >= req->p1_arr && now - req->p1_arr >= m_config->p1_dram_rowsort;
+        if (!aged) {
+          size_t best = m_current_bins[bank][req->row].size();
+          for (std::map<unsigned, std::list<std::list<dram_req_t *>::iterator> >::iterator
+                   it = m_current_bins[bank].begin();
+               it != m_current_bins[bank].end(); ++it) {
+            if (it->second.size() > best) {
+              best = it->second.size();
+              pick_row = it->first;
+            }
+          }
+        }
+        p1dr_sort(aged, pick_row != req->row);
+      }
+      bin_ptr = m_current_bins[bank].find(pick_row);
       assert(bin_ptr !=
              m_current_bins[bank].end());  // where did the request go???
       m_current_last_row[bank] = &(bin_ptr->second);

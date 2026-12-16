@@ -275,6 +275,11 @@ void memory_config::reg_options(class OptionParser *opp) {
   option_parser_register(opp, "-gpgpu_frfcfs_dram_sched_queue_size", OPT_INT32,
                          &gpgpu_frfcfs_dram_sched_queue_size,
                          "0 = unlimited (default); # entries per chip", "0");
+  option_parser_register(opp, "-p1_dram_rowsort", OPT_UINT32, &p1_dram_rowsort,
+                         "Plan 2 P1DR: on a row switch pick the row with the most "
+                         "queued requests unless the oldest waited this many core "
+                         "cycles; 0 = off (original FR-FCFS)",
+                         "0");
   option_parser_register(opp, "-gpgpu_dram_return_queue_size", OPT_INT32,
                          &gpgpu_dram_return_queue_size,
                          "0 = unlimited (default); # entries per chip", "0");

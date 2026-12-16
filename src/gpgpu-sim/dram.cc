@@ -449,6 +449,7 @@ void dram_t::cycle() {
 
   bool issued_col_cmd = false;
   bool issued_row_cmd = false;
+  int p1dr_colbk = -1;  // Phase I-h：這個 cycle 發 column 命令的 bank
 
   if (m_config->dual_bus_interface) {
     // dual bus interface
@@ -456,7 +457,10 @@ void dram_t::cycle() {
     for (unsigned i = 0; i < m_config->nbk; i++) {
       unsigned j = (i + prio) % m_config->nbk;
       issued_col_cmd = issue_col_command(j);
-      if (issued_col_cmd) break;
+      if (issued_col_cmd) {
+        p1dr_colbk = j;
+        break;
+      }
     }
     for (unsigned i = 0; i < m_config->nbk; i++) {
       unsigned j = (i + prio) % m_config->nbk;
@@ -477,7 +481,10 @@ void dram_t::cycle() {
     // issue only one row/column command
     for (unsigned i = 0; i < m_config->nbk; i++) {
       unsigned j = (i + prio) % m_config->nbk;
-      if (!issued_col_cmd) issued_col_cmd = issue_col_command(j);
+      if (!issued_col_cmd) {
+        issued_col_cmd = issue_col_command(j);
+        if (issued_col_cmd) p1dr_colbk = j;
+      }
 
       if (!issued_col_cmd && !issued_row_cmd)
         issued_row_cmd = issue_row_command(j);
@@ -492,6 +499,25 @@ void dram_t::cycle() {
   }
 
   issued = issued_row_cmd || issued_col_cmd;
+  // Phase I-h：發完命令後每個 bank 的狀態（只讀）
+  {
+    unsigned sw = 0, col = 0, wait = 0, idle = 0;
+    for (unsigned j = 0; j < m_config->nbk; j++) {
+      if ((int)j == p1dr_colbk) {
+        col++;
+      } else if (!bk[j]->mrq) {
+        idle++;
+      } else {
+        bool rd = bk[j]->mrq->rw == READ;
+        if (bk[j]->state != BANK_ACTIVE || bk[j]->curr_row != bk[j]->mrq->row ||
+            (rd ? bk[j]->RCDc : bk[j]->RCDWRc))
+          sw++;  // 切換中：precharge、等 activate、activate 後等 tRCD
+        else
+          wait++;  // row 對了，在等 tCCD／匯流排等時序
+      }
+    }
+    p1dr_bank_cycle(sw, col, wait, idle);
+  }
   if (!issued) {
     n_nop++;
     n_nop_partial++;

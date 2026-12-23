@@ -1263,9 +1263,12 @@ PowerscalingCoefficients *gpgpu_sim::get_scaling_coeffs() {
   return m_gpgpusim_wrapper->get_scaling_coeffs();
 }
 
+void ccx_print_and_flush();  // CCX（gpu-cache.cc）
+
 void gpgpu_sim::print_stats(unsigned long long streamID) {
   gpgpu_ctx->stats->ptx_file_line_stats_write_file();
   gpu_print_stat(streamID);
+  ccx_print_and_flush();  // CCX：印累計統計，清空影子結構（kernel 結束時 L1D 已清空）
 
   if (g_network_mode) {
     printf(

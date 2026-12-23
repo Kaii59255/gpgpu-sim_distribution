@@ -388,6 +388,202 @@ static inline void x4_note_miss(const std::string &name, tag_array *self, new_ad
 }
 // ===== end XSM =====
 
+// ===== begin CCX：CC × Cross-core 觀察統計（只讀，不改模擬行為；ccx/CC_CrossCore_統計規格.md）=====
+// 請求 = L1D 新配置 MSHR entry 的 global read（不含 atomic）。G = 4、8 各自分組（gid = sid / G）。
+// 每組兩套影子結構：R（merge table G=4:40、G=8:80，CC 24）與 U（都無限），狀態分開。
+// 環境變數 CCX_OFF 有設定時整段不做（驗證「開、關統計 cycles 逐位相同」用）。
+#include <list>
+#include <unordered_set>
+namespace {
+const int CCX_NSM = 16;
+const int CCX_NG = 2;                 // G 的種類：0 → 4，1 → 8
+const int CCX_GSZ[CCX_NG] = {4, 8};
+const int CCX_MAXGRP = 4;             // 16 / 4
+const int CCX_NBIN = 11;              // LE50..LE50000、INF、FIRST
+const int CCX_NGAP = 4;               // ANY、OTHER_DURING、OTHER_AFTER、FILL
+typedef unsigned long long ccx_addr_t;
+struct ccx_cc_t {                     // fully-associative、LRU；cap = 0 表示無限
+  size_t cap;
+  std::list<ccx_addr_t> lru;          // 前面是最近用過
+  std::unordered_map<ccx_addr_t, std::list<ccx_addr_t>::iterator> pos;
+  bool has(ccx_addr_t a) const { return pos.count(a) != 0; }
+  void touch(ccx_addr_t a) { lru.splice(lru.begin(), lru, pos[a]); }
+  void insert(ccx_addr_t a) {
+    if (has(a)) { touch(a); return; }
+    lru.push_front(a); pos[a] = lru.begin();
+    if (cap && lru.size() > cap) { pos.erase(lru.back()); lru.pop_back(); }
+  }
+  bool remove(ccx_addr_t a) {
+    std::unordered_map<ccx_addr_t, std::list<ccx_addr_t>::iterator>::iterator it = pos.find(a);
+    if (it == pos.end()) return false;
+    lru.erase(it->second); pos.erase(it); return true;
+  }
+  void clear() { lru.clear(); pos.clear(); }
+};
+struct ccx_mte_t { int leader; unsigned short sms; };
+struct ccx_grp_t {
+  size_t mt_cap;                      // 0 = 無限
+  std::unordered_map<ccx_addr_t, ccx_mte_t> mt;
+  ccx_cc_t cc;
+};
+struct ccx_hist_t {
+  bool has_last, has_other, has_fill;
+  int last_sid, other_sid;
+  unsigned long long last_t, other_t, fill_t;
+  ccx_hist_t() : has_last(false), has_other(false), has_fill(false), last_sid(-1), other_sid(-1), last_t(0), other_t(0), fill_t(0) {}
+};
+struct ccx_stat_t {
+  bool off;
+  ccx_grp_t grp[CCX_NG][2][CCX_MAXGRP];                  // [G][CFG 0=R 1=U][組]
+  std::unordered_map<ccx_addr_t, ccx_hist_t> hist[CCX_NG][CCX_MAXGRP];
+  unsigned long long total[CCX_NG][2], cls[CCX_NG][2][6], mt_full[CCX_NG][2], cc_winv[CCX_NG][2], bad[CCX_NG][2];
+  unsigned long long gap[CCX_NG][CCX_NGAP][CCX_NBIN];
+  unsigned long long local_r, atomic, write, flushes;
+  int max_sid;
+  ccx_stat_t() {
+    off = getenv("CCX_OFF") != NULL;
+    memset(total, 0, sizeof(total)); memset(cls, 0, sizeof(cls)); memset(mt_full, 0, sizeof(mt_full));
+    memset(cc_winv, 0, sizeof(cc_winv)); memset(bad, 0, sizeof(bad)); memset(gap, 0, sizeof(gap));
+    local_r = atomic = write = flushes = 0; max_sid = -1;
+    for (int gi = 0; gi < CCX_NG; gi++)
+      for (int g = 0; g < CCX_MAXGRP; g++) {
+        grp[gi][0][g].mt_cap = CCX_GSZ[gi] == 4 ? 40 : 80; grp[gi][0][g].cc.cap = 24;
+        grp[gi][1][g].mt_cap = 0;                          grp[gi][1][g].cc.cap = 0;
+      }
+  }
+};
+ccx_stat_t g_ccx;
+inline int ccx_bin(unsigned long long d) {
+  static const unsigned long long ub[9] = {50, 100, 200, 500, 1000, 2000, 5000, 10000, 50000};
+  for (int i = 0; i < 9; i++) if (d <= ub[i]) return i;
+  return 9;
+}
+inline int ccx_sid(const std::string &name) {
+  int s = xsm_sm_id(name);
+  if (s > g_ccx.max_sid) g_ccx.max_sid = s;
+  return s;
+}
+}  // namespace
+
+// L1D 接受一筆存取（RF 不算）：計 atomic、write；global write 時把同組 CC 裡的這條 line 移除
+static inline void ccx_on_access(const std::string &name, mem_fetch *mf, bool wr, enum cache_request_status acc) {
+  if (g_ccx.off || acc == RESERVATION_FAIL || !xsm_is_l1d(name)) return;
+  if (mf->isatomic()) { g_ccx.atomic++; return; }
+  if (!wr) return;
+  g_ccx.write++;
+  if (mf->get_access_type() != GLOBAL_ACC_W) return;
+  int sid = ccx_sid(name);
+  ccx_addr_t L = mf->get_addr() & ~127ULL;
+  for (int gi = 0; gi < CCX_NG; gi++)
+    for (int cfg = 0; cfg < 2; cfg++)
+      if (g_ccx.grp[gi][cfg][sid / CCX_GSZ[gi]].cc.remove(L)) g_ccx.cc_winv[gi][cfg]++;
+}
+
+// 新配置 MSHR entry 時（在 x4_note_miss 之後呼叫，鄰居的 tag_array 指標已由 XSM4 記下）
+static inline void ccx_on_miss(const std::string &name, new_addr_type blk, mem_fetch *mf, unsigned long long now) {
+  if (g_ccx.off || mf->is_write() || !xsm_is_l1d(name)) return;
+  if (mf->isatomic()) return;                       // atomic 在 ccx_on_access 計
+  if (mf->get_access_type() == LOCAL_ACC_R) { g_ccx.local_r++; return; }
+  if (mf->get_access_type() != GLOBAL_ACC_R) return;
+  int sid = ccx_sid(name);
+  ccx_addr_t L = (ccx_addr_t)blk & ~127ULL;
+  // 同組其他 SM 的 L1D 是否有這條 line（VALID／MODIFIED；只讀，不更新 LRU）
+  bool nb[CCX_NSM];
+  for (int o = 0; o < CCX_NSM; o++) {
+    nb[o] = false;
+    if (o == sid || !g_x4_tag[o]) continue;
+    unsigned idx;
+    nb[o] = g_x4_tag[o]->probe(blk, idx, mf, false, true) == HIT;
+  }
+  for (int gi = 0; gi < CCX_NG; gi++) {
+    int G = CCX_GSZ[gi], g = sid / G;
+    bool N = false;
+    for (int o = g * G; o < (g + 1) * G && o < CCX_NSM; o++) if (nb[o]) N = true;
+    bool I_U = false;
+    for (int cfg = 0; cfg < 2; cfg++) {
+      ccx_grp_t &st = g_ccx.grp[gi][cfg][g];
+      bool C = st.cc.has(L), I = st.mt.count(L) != 0;
+      if (I && C) g_ccx.bad[gi][cfg]++;
+      int k = I ? (N ? 4 : 1) : C ? (N ? 5 : 2) : (N ? 3 : 0);
+      g_ccx.cls[gi][cfg][k]++;
+      g_ccx.total[gi][cfg]++;
+      if (cfg == 1) I_U = I;
+    }
+    // 時間差：先算，再更新
+    ccx_hist_t &h = g_ccx.hist[gi][g][L];
+    g_ccx.gap[gi][0][h.has_last ? ccx_bin(now - h.last_t) : 10]++;
+    bool ho = false; unsigned long long ot = 0;
+    if (h.has_last && h.last_sid != sid) { ho = true; ot = h.last_t; }
+    else if (h.has_other) { ho = true; ot = h.other_t; }
+    g_ccx.gap[gi][I_U ? 1 : 2][ho ? ccx_bin(now - ot) : 10]++;
+    if (!I_U && h.has_fill) g_ccx.gap[gi][3][ccx_bin(now - h.fill_t)]++;
+    if (!h.has_last || h.last_sid != sid) {
+      h.has_other = h.has_last; h.other_sid = h.last_sid; h.other_t = h.last_t;
+      h.last_sid = sid;
+    }
+    h.has_last = true; h.last_t = now;
+    // 更新影子結構
+    for (int cfg = 0; cfg < 2; cfg++) {
+      ccx_grp_t &st = g_ccx.grp[gi][cfg][g];
+      std::unordered_map<ccx_addr_t, ccx_mte_t>::iterator e;
+      if (st.cc.has(L)) st.cc.touch(L);
+      else if ((e = st.mt.find(L)) != st.mt.end()) e->second.sms |= (unsigned short)(1u << sid);
+      else if (!st.mt_cap || st.mt.size() < st.mt_cap) { ccx_mte_t x; x.leader = sid; x.sms = (unsigned short)(1u << sid); st.mt[L] = x; }
+      else g_ccx.mt_full[gi][cfg]++;
+    }
+  }
+}
+
+// 整條 line 填回 L1D（MSHR entry 標成 ready）時
+static inline void ccx_on_fill(const std::string &name, new_addr_type blk, unsigned long long now) {
+  if (g_ccx.off || !xsm_is_l1d(name)) return;
+  int sid = ccx_sid(name);
+  ccx_addr_t L = (ccx_addr_t)blk & ~127ULL;
+  for (int gi = 0; gi < CCX_NG; gi++) {
+    int g = sid / CCX_GSZ[gi];
+    ccx_hist_t &h = g_ccx.hist[gi][g][L];
+    h.has_fill = true; h.fill_t = now;
+    for (int cfg = 0; cfg < 2; cfg++) {
+      ccx_grp_t &st = g_ccx.grp[gi][cfg][g];
+      std::unordered_map<ccx_addr_t, ccx_mte_t>::iterator e = st.mt.find(L);
+      if (e != st.mt.end() && e->second.leader == sid) {
+        if (__builtin_popcount((unsigned)e->second.sms) >= 2) st.cc.insert(L);
+        st.mt.erase(e);
+      }
+    }
+  }
+}
+
+// 每次印統計時（kernel 結束、L1D 已清空）：印累計值，再清空所有影子結構
+void ccx_print_and_flush() {
+  if (g_ccx.off || g_ccx.max_sid < 0) return;
+  static const char *cn[2] = {"R", "U"};
+  static const char *tn[CCX_NGAP] = {"ANY", "OTHER_DURING", "OTHER_AFTER", "FILL"};
+  printf("CCX_META SMS=%d FLUSHES=%llu\n", g_ccx.max_sid + 1, g_ccx.flushes + 1);
+  for (int gi = 0; gi < CCX_NG; gi++)
+    for (int cfg = 0; cfg < 2; cfg++) {
+      unsigned long long *c = g_ccx.cls[gi][cfg];
+      printf("CCX_CLS G=%d CFG=%s TOTAL=%llu NONE=%llu I=%llu C=%llu N=%llu IN=%llu CN=%llu MT_FULL=%llu CC_WINV=%llu BAD_IC=%llu\n",
+             CCX_GSZ[gi], cn[cfg], g_ccx.total[gi][cfg], c[0], c[1], c[2], c[3], c[4], c[5],
+             g_ccx.mt_full[gi][cfg], g_ccx.cc_winv[gi][cfg], g_ccx.bad[gi][cfg]);
+    }
+  for (int gi = 0; gi < CCX_NG; gi++)
+    for (int t = 0; t < CCX_NGAP; t++) {
+      unsigned long long *b = g_ccx.gap[gi][t];
+      printf("CCX_GAP G=%d TYPE=%s LE50=%llu LE100=%llu LE200=%llu LE500=%llu LE1000=%llu LE2000=%llu LE5000=%llu LE10000=%llu LE50000=%llu INF=%llu FIRST=%llu\n",
+             CCX_GSZ[gi], tn[t], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]);
+    }
+  printf("CCX_EXCL LOCAL_R=%llu ATOMIC=%llu WRITE=%llu\n", g_ccx.local_r, g_ccx.atomic, g_ccx.write);
+  fflush(stdout);
+  g_ccx.flushes++;
+  for (int gi = 0; gi < CCX_NG; gi++)
+    for (int g = 0; g < CCX_MAXGRP; g++) {
+      g_ccx.hist[gi][g].clear();
+      for (int cfg = 0; cfg < 2; cfg++) { g_ccx.grp[gi][cfg][g].mt.clear(); g_ccx.grp[gi][cfg][g].cc.clear(); }
+    }
+}
+// ===== end CCX =====
+
 static inline bool mshr_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
 static inline int mshr_note_add(const std::string &name, unsigned long long addr, unsigned t, unsigned merged_now, unsigned max_merge, unsigned used_after, unsigned cap) {
   if (!mshr_is_l1d(name)) return 0;
@@ -1732,6 +1928,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   bool has_atomic = false;
   lat_note(m_name, e->second.m_block_addr, mf, xcrit, time);
   m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
+  ccx_on_fill(m_name, e->second.m_block_addr, time);  // CCX
   if (has_atomic) {
     assert(m_config.m_alloc_policy == ON_MISS);
     cache_block_t *block = m_tag_array->get_block(e->second.m_cache_index);
@@ -1808,6 +2005,7 @@ void baseline_cache::m5_fill(mem_fetch *mf, unsigned time) {
   if (m_mshrs.m5_dec(e->second.m_block_addr) == 0) {
     bool has_atomic = false;
     m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
+    ccx_on_fill(m_name, e->second.m_block_addr, time);  // CCX
     if (has_atomic) {
       if (!b->is_modified_line()) m_tag_array->inc_dirty();
       b->set_status(MODIFIED, mf->get_access_sector_mask());
@@ -1971,6 +2169,7 @@ void baseline_cache::send_read_request(new_addr_type addr,
       if (vb->is_valid_line() || vb->is_modified_line()) xsm_note_evict(m_name, vb->m_block_addr);
     }
     x4_note_miss(m_name, m_tag_array, block_addr, mf);  // XSM4
+    ccx_on_miss(m_name, block_addr, mf, time);          // CCX
     if (read_only)
       m_tag_array->access(block_addr, time, cache_index, mf);
     else
@@ -2591,6 +2790,7 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
   enum cache_request_status access_status =
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
   x4_note_read(m_name, wr, probe_status, access_status);  // XSM4
+  ccx_on_access(m_name, mf, wr, access_status);           // CCX
   m_stats.inc_stats(mf->get_access_type(),
                     m_stats.select_stats_status(probe_status, access_status),
                     mf->get_streamID());

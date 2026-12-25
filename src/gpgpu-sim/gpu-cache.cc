@@ -594,7 +594,8 @@ void ccx_print_and_flush() {
 // 放入：insert=0 每次 L1D 回填就放；insert=1 照 CCX 規格，在途期間同組 >= 2 個 SM 要過才放
 //      （追蹤表每組 track 格，滿了就不追蹤；leader 自己回填時判斷）。命中時只更新 LRU，不建追蹤。
 // 同組有 SM 寫入（global write）或 atomic 時移除那條 line；kernel 結束時清空。
-// 不支援 sector L1D 與計畫 2 M5（遇到時不查 CC，CCSIM_SKIP 計數）。
+// sector MSHR（S）的 L1D：CC 命中送回的是原請求本身（整條 line），fill 時不等 4 個 sector，直接算完成。
+// 不支援計畫 2 M5（遇到時不查 CC，CCSIM_SKIP 計數）。
 cc_sim_config g_cc_cfg;
 namespace {
 typedef unsigned long long ccs_addr_t;
@@ -627,6 +628,7 @@ struct ccs_stat_t {
   std::vector<ccs_grp_t> grp;
   std::vector<std::deque<std::pair<unsigned long long, mem_fetch *> > > ready;  // [tpc]
   unsigned long long lookups, hits, inserts, evicts, winv, trk_full, skip, sum_lat, sum_port_wait, flushes, delivered;
+  std::unordered_set<mem_fetch *> served;  // CC 命中、整條 line 由 CC 送回的請求
   bool warned;
   ccs_stat_t() : lookups(0), hits(0), inserts(0), evicts(0), winv(0), trk_full(0), skip(0), sum_lat(0),
                  sum_port_wait(0), flushes(0), delivered(0), warned(false) {}
@@ -645,9 +647,9 @@ static bool cc_sim_try(const std::string &name, const cache_config &cfg, new_add
   if (!g_cc_cfg.enable || !xsm_is_l1d(name) || mf->is_write() || mf->isatomic() ||
       mf->get_access_type() != GLOBAL_ACC_R)
     return false;
-  if (cfg.get_mshr_type() == SECTOR_ASSOC || cfg.m5_on()) {
+  if (cfg.m5_on()) {
     g_ccs.skip++;
-    if (!g_ccs.warned) { g_ccs.warned = true; printf("CCSIM_WARN sector L1D or M5: CC not used\n"); }
+    if (!g_ccs.warned) { g_ccs.warned = true; printf("CCSIM_WARN plan 2 M5: CC not used\n"); }
     return false;
   }
   unsigned sid = mf->get_sid();
@@ -661,6 +663,7 @@ static bool cc_sim_try(const std::string &name, const cache_config &cfg, new_add
     unsigned long long t = start + g_cc_cfg.latency;
     g_ccs.hits++; g_ccs.sum_lat += t - now; g_ccs.sum_port_wait += start - now;
     mf->set_reply();
+    g_ccs.served.insert(mf);
     unsigned tpc = mf->get_tpc();
     if (tpc >= g_ccs.ready.size()) g_ccs.ready.resize(tpc + 1);
     g_ccs.ready[tpc].push_back(std::make_pair(t, mf));
@@ -677,7 +680,7 @@ static bool cc_sim_try(const std::string &name, const cache_config &cfg, new_add
 
 // L1D 整條 line 回填（MSHR entry 標成 ready）
 static void cc_sim_on_fill(const std::string &name, const cache_config &cfg, new_addr_type blk, mem_fetch *mf) {
-  if (!g_cc_cfg.enable || !xsm_is_l1d(name) || cfg.get_mshr_type() == SECTOR_ASSOC || cfg.m5_on()) return;
+  if (!g_cc_cfg.enable || !xsm_is_l1d(name) || cfg.m5_on()) return;
   if (mf->get_access_type() != GLOBAL_ACC_R || mf->isatomic()) return;
   unsigned sid = mf->get_sid();
   ccs_addr_t L = (ccs_addr_t)blk & ~127ULL;
@@ -699,6 +702,12 @@ static void cc_sim_on_access(const std::string &name, mem_fetch *mf, bool wr, en
   if (!g_cc_cfg.enable || acc == RESERVATION_FAIL || !xsm_is_l1d(name)) return;
   if (!(mf->isatomic() || (wr && mf->get_access_type() == GLOBAL_ACC_W))) return;
   if (g_ccs.g(mf->get_sid()).cc.remove(mf->get_addr() & ~127ULL)) g_ccs.winv++;
+}
+
+// fill 時問：這個 mf 是不是 CC 送回的整條 line（是的話順便從集合移除）
+static bool cc_sim_served(mem_fetch *mf) {
+  if (!g_cc_cfg.enable) return false;
+  return g_ccs.served.erase(mf) != 0;
 }
 
 mem_fetch *cc_sim_pop_ready(unsigned tpc, unsigned long long now) {
@@ -2041,7 +2050,9 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
     return;
   }
   mem_fetch *xcrit = mf;  // XSM3：最後回來的 sector（關鍵路徑），延後刪除
-  if (m_config.m_mshr_type == SECTOR_ASSOC) {
+  if (m_config.m_mshr_type == SECTOR_ASSOC && cc_sim_served(mf)) {
+    // CCSIM：CC 送回的是原請求本身（整條 line），不用等 4 個 sector
+  } else if (m_config.m_mshr_type == SECTOR_ASSOC) {
     assert(mf->get_original_mf());
     extra_mf_fields_lookup::iterator e =
         m_extra_mf_fields.find(mf->get_original_mf());

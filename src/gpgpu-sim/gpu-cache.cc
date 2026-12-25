@@ -392,6 +392,7 @@ static inline void x4_note_miss(const std::string &name, tag_array *self, new_ad
 // 請求 = L1D 新配置 MSHR entry 的 global read（不含 atomic）。G = 4、8 各自分組（gid = sid / G）。
 // 每組兩套影子結構：R（merge table G=4:40、G=8:80，CC 24）與 U（都無限），狀態分開。
 // 環境變數 CCX_OFF 有設定時整段不做（驗證「開、關統計 cycles 逐位相同」用）。
+#include <deque>
 #include <list>
 #include <unordered_set>
 namespace {
@@ -583,6 +584,148 @@ void ccx_print_and_flush() {
     }
 }
 // ===== end CCX =====
+
+// ===== begin CCSIM：真的 CC 時序模擬（預設關閉；-gpgpu_cc_sim 1 開啟）=====
+// 每組（sid / group）一個 fully-associative、LRU 的 CC，只存 line 位址（資料由功能模擬負責）。
+// L1D global read 新配置 MSHR entry 時先查 CC：
+//   命中 → 不進 miss queue、不送 L2；在 max(now, 埠空閒) + latency 時放進該 SM cluster 的回應佇列，
+//          之後照一般回覆走 ldst_unit → L1D fill（受 L1D fill port 限制）。
+//   沒命中 → 照原本的路徑送 L2（查詢不另加延遲，視為和送出平行）。
+// 放入：insert=0 每次 L1D 回填就放；insert=1 照 CCX 規格，在途期間同組 >= 2 個 SM 要過才放
+//      （追蹤表每組 track 格，滿了就不追蹤；leader 自己回填時判斷）。命中時只更新 LRU，不建追蹤。
+// 同組有 SM 寫入（global write）或 atomic 時移除那條 line；kernel 結束時清空。
+// 不支援 sector L1D 與計畫 2 M5（遇到時不查 CC，CCSIM_SKIP 計數）。
+cc_sim_config g_cc_cfg;
+namespace {
+typedef unsigned long long ccs_addr_t;
+struct ccs_cc_t {
+  std::list<ccs_addr_t> lru;
+  std::unordered_map<ccs_addr_t, std::list<ccs_addr_t>::iterator> pos;
+  bool has(ccs_addr_t a) const { return pos.count(a) != 0; }
+  void touch(ccs_addr_t a) { lru.splice(lru.begin(), lru, pos[a]); }
+  bool insert(ccs_addr_t a, size_t cap) {  // 回傳是否擠掉一條
+    if (has(a)) { touch(a); return false; }
+    lru.push_front(a); pos[a] = lru.begin();
+    if (cap && lru.size() > cap) { pos.erase(lru.back()); lru.pop_back(); return true; }
+    return false;
+  }
+  bool remove(ccs_addr_t a) {
+    std::unordered_map<ccs_addr_t, std::list<ccs_addr_t>::iterator>::iterator it = pos.find(a);
+    if (it == pos.end()) return false;
+    lru.erase(it->second); pos.erase(it); return true;
+  }
+  void clear() { lru.clear(); pos.clear(); }
+};
+struct ccs_trk_t { unsigned leader; unsigned long long sms; };
+struct ccs_grp_t {
+  ccs_cc_t cc;
+  std::unordered_map<ccs_addr_t, ccs_trk_t> trk;
+  unsigned long long port_free;  // CC 埠下一次空閒的 cycle
+  ccs_grp_t() : port_free(0) {}
+};
+struct ccs_stat_t {
+  std::vector<ccs_grp_t> grp;
+  std::vector<std::deque<std::pair<unsigned long long, mem_fetch *> > > ready;  // [tpc]
+  unsigned long long lookups, hits, inserts, evicts, winv, trk_full, skip, sum_lat, sum_port_wait, flushes, delivered;
+  bool warned;
+  ccs_stat_t() : lookups(0), hits(0), inserts(0), evicts(0), winv(0), trk_full(0), skip(0), sum_lat(0),
+                 sum_port_wait(0), flushes(0), delivered(0), warned(false) {}
+  ccs_grp_t &g(unsigned sid) {
+    unsigned k = sid / (g_cc_cfg.group ? g_cc_cfg.group : 1);
+    if (k >= grp.size()) grp.resize(k + 1);
+    return grp[k];
+  }
+  size_t track_cap() const { return g_cc_cfg.track ? g_cc_cfg.track : 10 * (g_cc_cfg.group ? g_cc_cfg.group : 1); }
+};
+ccs_stat_t g_ccs;
+}  // namespace
+
+// L1D 新 miss（新配置 MSHR entry 的 global read）。命中 CC 回傳 true（mf 已排進回覆佇列，呼叫者不要送 L2）
+static bool cc_sim_try(const std::string &name, const cache_config &cfg, new_addr_type blk, mem_fetch *mf, unsigned long long now) {
+  if (!g_cc_cfg.enable || !xsm_is_l1d(name) || mf->is_write() || mf->isatomic() ||
+      mf->get_access_type() != GLOBAL_ACC_R)
+    return false;
+  if (cfg.get_mshr_type() == SECTOR_ASSOC || cfg.m5_on()) {
+    g_ccs.skip++;
+    if (!g_ccs.warned) { g_ccs.warned = true; printf("CCSIM_WARN sector L1D or M5: CC not used\n"); }
+    return false;
+  }
+  unsigned sid = mf->get_sid();
+  ccs_addr_t L = (ccs_addr_t)blk & ~127ULL;
+  ccs_grp_t &G = g_ccs.g(sid);
+  g_ccs.lookups++;
+  if (G.cc.has(L)) {
+    G.cc.touch(L);
+    unsigned long long start = G.port_free > now ? G.port_free : now;
+    G.port_free = start + g_cc_cfg.occ;
+    unsigned long long t = start + g_cc_cfg.latency;
+    g_ccs.hits++; g_ccs.sum_lat += t - now; g_ccs.sum_port_wait += start - now;
+    mf->set_reply();
+    unsigned tpc = mf->get_tpc();
+    if (tpc >= g_ccs.ready.size()) g_ccs.ready.resize(tpc + 1);
+    g_ccs.ready[tpc].push_back(std::make_pair(t, mf));
+    return true;
+  }
+  if (g_cc_cfg.insert == 1) {  // 在途追蹤
+    std::unordered_map<ccs_addr_t, ccs_trk_t>::iterator e = G.trk.find(L);
+    if (e != G.trk.end()) e->second.sms |= 1ULL << (sid & 63);
+    else if (G.trk.size() < g_ccs.track_cap()) { ccs_trk_t x; x.leader = sid; x.sms = 1ULL << (sid & 63); G.trk[L] = x; }
+    else g_ccs.trk_full++;
+  }
+  return false;
+}
+
+// L1D 整條 line 回填（MSHR entry 標成 ready）
+static void cc_sim_on_fill(const std::string &name, const cache_config &cfg, new_addr_type blk, mem_fetch *mf) {
+  if (!g_cc_cfg.enable || !xsm_is_l1d(name) || cfg.get_mshr_type() == SECTOR_ASSOC || cfg.m5_on()) return;
+  if (mf->get_access_type() != GLOBAL_ACC_R || mf->isatomic()) return;
+  unsigned sid = mf->get_sid();
+  ccs_addr_t L = (ccs_addr_t)blk & ~127ULL;
+  ccs_grp_t &G = g_ccs.g(sid);
+  bool put = false;
+  if (g_cc_cfg.insert == 0) put = true;
+  else {
+    std::unordered_map<ccs_addr_t, ccs_trk_t>::iterator e = G.trk.find(L);
+    if (e != G.trk.end() && e->second.leader == sid) {
+      put = __builtin_popcountll(e->second.sms) >= 2;
+      G.trk.erase(e);
+    }
+  }
+  if (put) { g_ccs.inserts++; if (G.cc.insert(L, g_cc_cfg.lines)) g_ccs.evicts++; }
+}
+
+// L1D 接受 global write 或 atomic：移除同組 CC 裡的那條 line
+static void cc_sim_on_access(const std::string &name, mem_fetch *mf, bool wr, enum cache_request_status acc) {
+  if (!g_cc_cfg.enable || acc == RESERVATION_FAIL || !xsm_is_l1d(name)) return;
+  if (!(mf->isatomic() || (wr && mf->get_access_type() == GLOBAL_ACC_W))) return;
+  if (g_ccs.g(mf->get_sid()).cc.remove(mf->get_addr() & ~127ULL)) g_ccs.winv++;
+}
+
+mem_fetch *cc_sim_pop_ready(unsigned tpc, unsigned long long now) {
+  if (!g_cc_cfg.enable || tpc >= g_ccs.ready.size()) return NULL;
+  std::deque<std::pair<unsigned long long, mem_fetch *> > &q = g_ccs.ready[tpc];
+  if (q.empty() || q.front().first > now) return NULL;
+  mem_fetch *mf = q.front().second;
+  q.pop_front();
+  g_ccs.delivered++;
+  return mf;
+}
+
+void cc_sim_print_and_flush() {
+  if (!g_cc_cfg.enable) return;
+  unsigned long long pend = 0;
+  for (size_t i = 0; i < g_ccs.ready.size(); i++) pend += g_ccs.ready[i].size();
+  printf("CCSIM_CFG GROUP=%u LINES=%u LATENCY=%u OCC=%u INSERT=%u TRACK=%zu\n", g_cc_cfg.group, g_cc_cfg.lines,
+         g_cc_cfg.latency, g_cc_cfg.occ, g_cc_cfg.insert, g_ccs.track_cap());
+  printf("CCSIM LOOKUPS=%llu HITS=%llu INSERTS=%llu EVICTS=%llu WINV=%llu TRK_FULL=%llu SKIP=%llu "
+         "SUM_LAT=%llu SUM_PORT_WAIT=%llu DELIVERED=%llu PENDING=%llu FLUSHES=%llu\n",
+         g_ccs.lookups, g_ccs.hits, g_ccs.inserts, g_ccs.evicts, g_ccs.winv, g_ccs.trk_full, g_ccs.skip,
+         g_ccs.sum_lat, g_ccs.sum_port_wait, g_ccs.delivered, pend, g_ccs.flushes + 1);
+  fflush(stdout);
+  g_ccs.flushes++;
+  for (size_t i = 0; i < g_ccs.grp.size(); i++) { g_ccs.grp[i].cc.clear(); g_ccs.grp[i].trk.clear(); }
+}
+// ===== end CCSIM =====
 
 static inline bool mshr_is_l1d(const std::string &n) { return n.size() >= 3 && n.compare(0, 3, "L1D") == 0; }
 static inline int mshr_note_add(const std::string &name, unsigned long long addr, unsigned t, unsigned merged_now, unsigned max_merge, unsigned used_after, unsigned cap) {
@@ -1929,6 +2072,7 @@ void baseline_cache::fill(mem_fetch *mf, unsigned time) {
   lat_note(m_name, e->second.m_block_addr, mf, xcrit, time);
   m_mshrs.mark_ready(e->second.m_block_addr, has_atomic), mshr_note_fill(m_name, e->second.m_block_addr, time);
   ccx_on_fill(m_name, e->second.m_block_addr, time);  // CCX
+  cc_sim_on_fill(m_name, m_config, e->second.m_block_addr, mf);  // CCSIM
   if (has_atomic) {
     assert(m_config.m_alloc_policy == ON_MISS);
     cache_block_t *block = m_tag_array->get_block(e->second.m_cache_index);
@@ -2187,7 +2331,8 @@ void baseline_cache::send_read_request(new_addr_type addr,
         mshr_addr, mf->get_addr(), cache_index, mf->get_data_size(), m_config);
     mf->set_data_size(m_config.get_atom_sz());
     mf->set_addr(mshr_addr);
-    m_miss_queue.push_back(mf);
+    if (!cc_sim_try(m_name, m_config, block_addr, mf, time))  // CCSIM：命中 CC 就不送 L2
+      m_miss_queue.push_back(mf);
     mf->set_status(m_miss_queue_status, time);
     if (!wa) events.push_back(cache_event(READ_REQUEST_SENT));
 
@@ -2791,6 +2936,7 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
   x4_note_read(m_name, wr, probe_status, access_status);  // XSM4
   ccx_on_access(m_name, mf, wr, access_status);           // CCX
+  cc_sim_on_access(m_name, mf, wr, access_status);        // CCSIM
   m_stats.inc_stats(mf->get_access_type(),
                     m_stats.select_stats_status(probe_status, access_status),
                     mf->get_streamID());

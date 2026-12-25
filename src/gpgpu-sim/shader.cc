@@ -4757,6 +4757,16 @@ void simt_core_cluster::icnt_cycle() {
       }
     }
   }
+  // CCSIM：CC 命中的回覆到期就放進回應佇列（不經過網路；關閉時永遠是 NULL）
+  if (g_cc_cfg.enable &&
+      m_response_fifo.size() < m_config->n_simt_ejection_buffer_size) {
+    unsigned long long now = m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+    mem_fetch *ccmf = cc_sim_pop_ready(m_cluster_id, now);
+    if (ccmf) {
+      ccmf->set_status(IN_CLUSTER_TO_SHADER_QUEUE, now);
+      m_response_fifo.push_back(ccmf);
+    }
+  }
   if (m_response_fifo.size() < m_config->n_simt_ejection_buffer_size) {
     mem_fetch *mf = (mem_fetch *)::icnt_pop(m_cluster_id);
     if (!mf) return;

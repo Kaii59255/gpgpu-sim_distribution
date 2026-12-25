@@ -1989,4 +1989,20 @@ class tex_cache : public cache_t {
   extra_mf_fields_lookup m_extra_mf_fields;
 };
 
+// ===== CCSIM：真的 CC 時序模擬（gpu-cache.cc；預設關閉，關閉時完全不改原本路徑）=====
+struct cc_sim_config {
+  unsigned enable;   // -gpgpu_cc_sim：0 關閉，1 開啟
+  unsigned group;    // -gpgpu_cc_group：幾個 SM 一組共用一個 CC（gid = sid / group）
+  unsigned lines;    // -gpgpu_cc_lines：每組 CC 幾條 128B line（0 = 無限）
+  unsigned latency;  // -gpgpu_cc_latency：CC 命中到資料放進 SM cluster 回應佇列的 cycle 數（SM 時脈）
+  unsigned occ;      // -gpgpu_cc_occ：每次命中占用該組 CC 埠幾個 cycle（頻寬限制）
+  unsigned insert;   // -gpgpu_cc_insert：0 每次 L1D 回填都放入；1 在途期間同組 >= 2 個 SM 要過才放入
+  unsigned track;    // -gpgpu_cc_track：insert=1 用的在途追蹤表每組幾格（0 = 10 x group）
+};
+extern cc_sim_config g_cc_cfg;
+// SM cluster 每個 icnt cycle 呼叫：取出這個 cluster 已到期的 CC 回覆（沒有則回傳 NULL）
+mem_fetch *cc_sim_pop_ready(unsigned tpc, unsigned long long now);
+// 每次印統計時（kernel 結束）：印 CCSIM 累計統計並清空 CC
+void cc_sim_print_and_flush();
+
 #endif

@@ -375,6 +375,21 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          "L1D partial-sector fetch (0=off, 1=touched sectors, "
                          "2=one sector or whole line, 3=whole line)",
                          "0");
+  // CCSIM：真的 CC 時序模擬（gpu-cache.cc；預設關閉）。latency 預設 20 是暫定值，待依論文確認
+  option_parser_register(opp, "-gpgpu_cc_sim", OPT_UINT32, &g_cc_cfg.enable,
+                         "CC timing simulation (0=off, 1=on)", "0");
+  option_parser_register(opp, "-gpgpu_cc_group", OPT_UINT32, &g_cc_cfg.group,
+                         "SMs per CC group (gid = sid / group)", "4");
+  option_parser_register(opp, "-gpgpu_cc_lines", OPT_UINT32, &g_cc_cfg.lines,
+                         "CC capacity in 128B lines per group (0=unlimited)", "24");
+  option_parser_register(opp, "-gpgpu_cc_latency", OPT_UINT32, &g_cc_cfg.latency,
+                         "CC hit latency to SM cluster response queue (core cycles)", "20");
+  option_parser_register(opp, "-gpgpu_cc_occ", OPT_UINT32, &g_cc_cfg.occ,
+                         "cycles each CC hit occupies the group's CC port", "1");
+  option_parser_register(opp, "-gpgpu_cc_insert", OPT_UINT32, &g_cc_cfg.insert,
+                         "CC insert policy (0=every L1D fill, 1=>=2 SMs of group requested while in flight)", "1");
+  option_parser_register(opp, "-gpgpu_cc_track", OPT_UINT32, &g_cc_cfg.track,
+                         "in-flight tracker entries per group for insert=1 (0=10 x group)", "0");
   option_parser_register(opp, "-gpgpu_smem_latency", OPT_UINT32, &smem_latency,
                          "smem Latency", "3");
   option_parser_register(opp, "-gpgpu_cache:dl1PrefL1", OPT_CSTR,
@@ -1269,6 +1284,7 @@ void gpgpu_sim::print_stats(unsigned long long streamID) {
   gpgpu_ctx->stats->ptx_file_line_stats_write_file();
   gpu_print_stat(streamID);
   ccx_print_and_flush();  // CCX：印累計統計，清空影子結構（kernel 結束時 L1D 已清空）
+  cc_sim_print_and_flush();  // CCSIM：印累計統計，清空 CC
 
   if (g_network_mode) {
     printf(
